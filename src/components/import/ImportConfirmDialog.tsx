@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useStore } from "../../state/store";
 import { pickFolder } from "../../ipc/dialog";
 import { openArchive } from "../../ipc/archive";
@@ -21,6 +21,8 @@ export function ImportConfirmDialog() {
   const setImportStatus = useStore((s) => s.setImportStatus);
   const setImportError = useStore((s) => s.setImportError);
   const resetImport = useStore((s) => s.resetImport);
+
+  const [eventsOnly, setEventsOnly] = useState(false);
 
   // Set up event listeners when import starts
   useEffect(() => {
@@ -95,7 +97,7 @@ export function ImportConfirmDialog() {
     useStore.getState().setImportRootPath(rootPath);
     setImportStatus("running");
     try {
-      await startImport(rootPath, sources);
+      await startImport(rootPath, sources, eventsOnly);
     } catch (e) {
       setImportError(e instanceof Error ? e.message : String(e));
     }
@@ -131,6 +133,23 @@ export function ImportConfirmDialog() {
             </div>
           ))}
         </div>
+
+        <label className="mb-4 flex cursor-pointer items-start gap-2 rounded-md bg-neutral-800/60 px-3 py-2 text-sm text-neutral-300">
+          <input
+            type="checkbox"
+            checked={eventsOnly}
+            onChange={(e) => setEventsOnly(e.target.checked)}
+            className="mt-0.5 h-3.5 w-3.5 accent-blue-600"
+          />
+          <span>
+            Only import events
+            <span className="mt-0.5 block text-xs text-neutral-500">
+              Copies just the event clips and the clip right before each one (the
+              lead-up to the incident). Works for cameras that flag events (70mai,
+              Wolf Box, Thinkware).
+            </span>
+          </span>
+        </label>
 
         <div className="flex justify-end gap-2">
           <button

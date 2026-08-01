@@ -21,6 +21,7 @@ pub(crate) fn stage_source(
     source: &ImportSource,
     root_path: &Path,
     cancel_flag: &AtomicBool,
+    events_only: bool,
     app: &tauri::AppHandle,
     logger: &mut ImportLogger,
 ) -> Result<Vec<FileEntry>, AppError> {
@@ -100,8 +101,28 @@ pub(crate) fn stage_source(
         total_size += size;
     }
 
+    // Events-only mode: keep only event clips plus the clip immediately
+    // before each event (the "before the incident" footage), plus any GPS
+    // sidecar so the kept clips still get GPS. Runs before the free-space
+    // check and copy loop so counts/size reflect the reduced set.
+    if events_only {
+        let before = manifest.len();
+        manifest = filter_to_events(manifest);
+        total_size = manifest.iter().map(|e| e.size).sum();
+        logger.info(&format!(
+            "Events-only: kept {} of {} files ({})",
+            manifest.len(),
+            before,
+            diskspace::format_bytes(total_size)
+        ));
+    }
+
     if manifest.is_empty() {
-        logger.info(&format!("No files found in {}", source.path));
+        logger.info(&format!(
+            "No files to stage from {}{}",
+            source.path,
+            if events_only { " (no event clips found)" } else { "" }
+        ));
         return Ok(manifest);
     }
 
@@ -214,4 +235,78 @@ pub(crate) fn stage_source(
     ));
 
     Ok(manifest)
+}
+
+/// True if `filename` is a GPS sidecar log (`GPSData*.txt`). Kept in
+/// events-only mode so the retained clips still resolve GPS.
+fn is_gps_sidecar(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.starts_with("gpsdata") && lower.ends_with(".txt")
+}
+
+/// Reduce a manifest to just the event segments and, for each, the
+/// segment recorded immediately before it (the "before the incident"
+/// footage — the after is already inside the event clip). GPS sidecars
+/// are always kept. Files that don't parse as a known dashcam clip and
+/// aren't a sidecar are dropped.
+///
+/// Segments are keyed by the parser's `group_key` (all channels of one
+/// recording share it), so keeping a segment keeps every one of its
+/// channel files.
+fn filter_to_events(manifest: Vec<FileEntry>) -> Vec<FileEntry> {
+    use crate::scan::naming::{self, EventMode};
+    use std::collections::{HashMap, HashSet};
+
+    // One representative per segment: its start time and whether it's an event.
+    struct Seg {
+        key: String,
+        start: chrono::NaiveDateTime,
+        is_event: bool,
+    }
+    let mut by_key: HashMap<String, Seg> = HashMap::new();
+    for e in &manifest {
+        let fname = Path::new(&e.rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if let Ok(p) = naming::parse(fname) {
+            by_key.entry(p.group_key.clone()).or_insert(Seg {
+                key: p.group_key.clone(),
+                start: p.start_time,
+                is_event: matches!(p.event_mode, EventMode::Event),
+            });
+        }
+    }
+
+    // Chronological order, so "the segment before" is well defined.
+    let mut ordered: Vec<&Seg> = by_key.values().collect();
+    ordered.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
+
+    // Keep each event segment and its immediate predecessor (any mode).
+    let mut keep: HashSet<String> = HashSet::new();
+    for (i, s) in ordered.iter().enumerate() {
+        if s.is_event {
+            keep.insert(s.key.clone());
+            if i > 0 {
+                keep.insert(ordered[i - 1].key.clone());
+            }
+        }
+    }
+
+    manifest
+        .into_iter()
+        .filter(|e| {
+            let fname = Path::new(&e.rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if is_gps_sidecar(fname) {
+                return true;
+            }
+            match naming::parse(fname) {
+                Ok(p) => keep.contains(&p.group_key),
+                Err(_) => false,
+            }
+        })
+        .collect()
 }

@@ -64,6 +64,10 @@ pub async fn start_import(
     state: tauri::State<'_, ImportState>,
     root_path: String,
     sources: Vec<ImportSource>,
+    /// When true, stage only event clips plus the clip immediately before
+    /// each event (the "before the incident" footage). Default false.
+    /// (Tauri maps the JS `eventsOnly` key to this snake_case param.)
+    events_only: bool,
 ) -> Result<(), AppError> {
     if state.running.swap(true, Ordering::SeqCst) {
         return Err(AppError::ImportAlreadyRunning);
@@ -119,6 +123,7 @@ pub async fn start_import(
             &root_path,
             &sources,
             true,
+            events_only,
         );
         let _ = app.emit("import:complete", &result);
         running.store(false, Ordering::SeqCst);
@@ -222,6 +227,7 @@ pub async fn start_folder_import(
             &root_path,
             &sources,
             false,
+            false, // events_only: folder import always stages everything
         );
         let _ = app.emit("import:complete", &result);
         running.store(false, Ordering::SeqCst);
@@ -369,6 +375,7 @@ fn run_pipeline(
     root_path: &str,
     sources: &[ImportSource],
     wipe_eligible: bool,
+    events_only: bool,
 ) -> ImportResult {
     // The user opens the Videos folder for playback, but the import root is
     // one level up (where Videos/, Photos/, .staging/, .logs/ live as siblings).
@@ -442,6 +449,7 @@ fn run_pipeline(
             app,
             &mut logger,
             wipe_eligible,
+            events_only,
         );
         results.push(sr);
         logger.flush();
@@ -473,6 +481,7 @@ fn process_source(
     app: &tauri::AppHandle,
     logger: &mut ImportLogger,
     wipe_eligible: bool,
+    events_only: bool,
 ) -> SourceResult {
     let mut result = SourceResult {
         source_label: source.label.clone(),
@@ -493,7 +502,7 @@ fn process_source(
     };
 
     // Phase 1: Stage
-    let manifest = match stage::stage_source(source, root_path, cancel_flag, app, logger) {
+    let manifest = match stage::stage_source(source, root_path, cancel_flag, events_only, app, logger) {
         Ok(m) => m,
         Err(e) => {
             result.error = Some(e.to_string());

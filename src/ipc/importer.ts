@@ -20,8 +20,9 @@ export function discoverSources(): Promise<ImportSource[]> {
 export function startImport(
   rootPath: string,
   sources: ImportSource[],
+  eventsOnly = false,
 ): Promise<void> {
-  return invoke("start_import", { rootPath, sources });
+  return invoke("start_import", { rootPath, sources, eventsOnly });
 }
 
 /**

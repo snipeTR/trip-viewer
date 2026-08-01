@@ -71,6 +71,7 @@ The SD card import pipeline in `src-tauri/src/import/` has strict safety guarant
 7. **Hash-while-copy**: single-pass SHA-256 via explicit loop (no `TeeReader` in Rust std). Destination is re-hashed independently to detect storage corruption.
 8. **Sequential phases**: pre-flight → stage → confirm → wipe → distribute → unknowns → cleanup. Each source is processed fully before the next.
 9. **PreAllocFiles are skipped during staging** (not just deleted after) — they'd inflate progress counters and waste copy time.
+9b. **Events-only mode** (`start_import`'s `events_only` flag): `stage_source` filters the manifest to event segments + each event's immediately-preceding segment (by parsed `group_key`/timestamp), keeping GPS sidecars. Off by default; folder import always passes `false`.
 10. **Import root adjustment**: if the user-supplied `root_path` ends in `/Videos`, the parent is used as the import root. Videos/ and Photos/ are siblings at the root.
 
 ## Video layout rules
