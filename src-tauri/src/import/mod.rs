@@ -64,9 +64,9 @@ pub async fn start_import(
     state: tauri::State<'_, ImportState>,
     root_path: String,
     sources: Vec<ImportSource>,
-    /// When true, stage only event clips plus the clip immediately before
-    /// each event (the "before the incident" footage). Default false.
-    /// (Tauri maps the JS `eventsOnly` key to this snake_case param.)
+    // When true, stage only event clips plus the clip immediately before
+    // each event (the "before the incident" footage). Default false.
+    // (Tauri maps the JS `eventsOnly` key to this snake_case param.)
     events_only: bool,
 ) -> Result<(), AppError> {
     if state.running.swap(true, Ordering::SeqCst) {
