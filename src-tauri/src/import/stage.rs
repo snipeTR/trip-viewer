@@ -107,7 +107,7 @@ pub(crate) fn stage_source(
     // check and copy loop so counts/size reflect the reduced set.
     if events_only {
         let before = manifest.len();
-        manifest = filter_to_events(manifest);
+        manifest = filter_to_events(manifest, logger);
         total_size = manifest.iter().map(|e| e.size).sum();
         logger.info(&format!(
             "Events-only: kept {} of {} files ({})",
@@ -245,15 +245,23 @@ fn is_gps_sidecar(filename: &str) -> bool {
 }
 
 /// Reduce a manifest to just the event segments and, for each, the
-/// segment recorded immediately before it (the "before the incident"
-/// footage — the after is already inside the event clip). GPS sidecars
-/// are always kept. Files that don't parse as a known dashcam clip and
+/// lead-in segment recorded before it (the "before the incident" footage
+/// — the aftermath is already inside the event clip). GPS sidecars are
+/// always kept. Files that don't parse as a known dashcam clip and
 /// aren't a sidecar are dropped.
 ///
 /// Segments are keyed by the parser's `group_key` (all channels of one
 /// recording share it), so keeping a segment keeps every one of its
 /// channel files.
-fn filter_to_events(manifest: Vec<FileEntry>) -> Vec<FileEntry> {
+///
+/// Picking the lead-in walks **backwards past other event segments** to
+/// the nearest strictly-earlier NON-event clip. Dashcams commonly fire
+/// several consecutive event clips for one incident (70mai writes
+/// `EV…-000001`, `…-000002`, …); taking the literal previous segment
+/// would just land on another event clip and yield no ordinary footage
+/// at all. Requiring a strictly earlier start also skips clips a camera
+/// derives from the same moment with an identical timestamp.
+fn filter_to_events(manifest: Vec<FileEntry>, logger: &mut ImportLogger) -> Vec<FileEntry> {
     use crate::scan::naming::{self, EventMode};
     use std::collections::{HashMap, HashSet};
 
@@ -282,14 +290,45 @@ fn filter_to_events(manifest: Vec<FileEntry>) -> Vec<FileEntry> {
     let mut ordered: Vec<&Seg> = by_key.values().collect();
     ordered.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
 
-    // Keep each event segment and its immediate predecessor (any mode).
+    let event_count = ordered.iter().filter(|s| s.is_event).count();
+    logger.info(&format!(
+        "Events-only: {} segment(s) on card, {} flagged as events",
+        ordered.len(),
+        event_count
+    ));
+    if event_count == 0 {
+        logger.warn(
+            "Events-only: no event-flagged clips found. Either this camera \
+             doesn't mark events in its filenames, or the card has none.",
+        );
+    }
+
     let mut keep: HashSet<String> = HashSet::new();
     for (i, s) in ordered.iter().enumerate() {
-        if s.is_event {
-            keep.insert(s.key.clone());
-            if i > 0 {
-                keep.insert(ordered[i - 1].key.clone());
+        if !s.is_event {
+            continue;
+        }
+        keep.insert(s.key.clone());
+
+        // Nearest strictly-earlier non-event segment = the lead-in.
+        let lead_in = ordered[..i]
+            .iter()
+            .rev()
+            .find(|p| !p.is_event && p.start < s.start);
+        match lead_in {
+            Some(p) => {
+                let gap_s = (s.start - p.start).num_seconds();
+                logger.info(&format!(
+                    "Events-only: event {} — lead-in {} ({}s earlier)",
+                    s.key, p.key, gap_s
+                ));
+                keep.insert(p.key.clone());
             }
+            None => logger.warn(&format!(
+                "Events-only: event {} has no earlier non-event clip on the card; \
+                 copying the event alone.",
+                s.key
+            )),
         }
     }
 
@@ -309,4 +348,100 @@ fn filter_to_events(manifest: Vec<FileEntry>) -> Vec<FileEntry> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(rel: &str) -> FileEntry {
+        FileEntry {
+            rel_path: rel.to_string(),
+            size: 1,
+            source_hash: [0u8; 32],
+            staged_path: std::path::PathBuf::new(),
+            verified: false,
+        }
+    }
+
+    /// Run the filter over `files` and return the kept paths, sorted.
+    fn kept(files: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = ImportLogger::new(dir.path()).unwrap();
+        let manifest: Vec<FileEntry> = files.iter().map(|f| entry(f)).collect();
+        let mut names: Vec<String> = filter_to_events(manifest, &mut logger)
+            .into_iter()
+            .map(|e| e.rel_path)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn keeps_event_and_nearest_earlier_normal_clip() {
+        let names = kept(&[
+            "Normal/Front/NO20260529-195000-000000F.MP4",
+            "Normal/Front/NO20260529-195300-000001F.MP4",
+            "Event/Front/EV20260529-195756-000002F.MP4",
+            "Normal/Front/NO20260529-200000-000003F.MP4",
+        ]);
+        // The event plus only the clip immediately before it.
+        assert_eq!(
+            names,
+            vec![
+                "Event/Front/EV20260529-195756-000002F.MP4".to_string(),
+                "Normal/Front/NO20260529-195300-000001F.MP4".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn burst_of_events_still_gets_ordinary_lead_in() {
+        // Regression: picking the literal previous segment landed on another
+        // event clip, so a burst of events copied no ordinary footage at all.
+        let names = kept(&[
+            "Normal/Front/NO20260529-195300-000000F.MP4",
+            "Event/Front/EV20260529-195756-000001F.MP4",
+            "Event/Front/EV20260529-195806-000002F.MP4",
+            "Event/Front/EV20260529-195816-000003F.MP4",
+        ]);
+        assert!(
+            names.contains(&"Normal/Front/NO20260529-195300-000000F.MP4".to_string()),
+            "the normal clip before the burst must be kept: {names:?}"
+        );
+        assert_eq!(names.len(), 4, "all three events plus the lead-in: {names:?}");
+    }
+
+    #[test]
+    fn keeps_every_channel_of_a_kept_segment() {
+        let names = kept(&[
+            "Normal/Front/NO20260529-195300-000000F.MP4",
+            "Normal/Back/NO20260529-195300-000000B.MP4",
+            "Event/Front/EV20260529-195756-000001F.MP4",
+            "Event/Back/EV20260529-195756-000001B.MP4",
+        ]);
+        assert_eq!(names.len(), 4, "front and back of both segments: {names:?}");
+    }
+
+    #[test]
+    fn keeps_gps_sidecar_and_drops_unrelated_files() {
+        let names = kept(&[
+            "GPSData000001.txt",
+            "Normal/Front/NO20260529-195300-000000F.MP4",
+            "Event/Front/EV20260529-195756-000001F.MP4",
+            "notes.txt",
+        ]);
+        assert!(names.contains(&"GPSData000001.txt".to_string()));
+        assert!(!names.contains(&"notes.txt".to_string()));
+    }
+
+    #[test]
+    fn no_events_keeps_nothing_but_sidecars() {
+        let names = kept(&[
+            "GPSData000001.txt",
+            "Normal/Front/NO20260529-195300-000000F.MP4",
+            "Lapse/Front/LA20260529-200911-000006F.MP4",
+        ]);
+        assert_eq!(names, vec!["GPSData000001.txt".to_string()]);
+    }
 }
