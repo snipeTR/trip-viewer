@@ -16,11 +16,14 @@ import { UnknownFilesDialog } from "./components/import/UnknownFilesDialog";
 import { ImportSummary } from "./components/import/ImportSummary";
 import { IssuesView } from "./components/issues/IssuesView";
 import { ScanView } from "./components/scan/ScanView";
-import { ReviewView } from "./components/review/ReviewView";
+import { ManageView } from "./components/manage/ManageView";
 import { PlacesView } from "./components/places/PlacesView";
 import { TimelapseView } from "./components/timelapse/TimelapseView";
+import { SettingsView } from "./components/settings/SettingsView";
+import { VideoDisplayTrial } from "./components/settings/VideoDisplayTrial";
 import { useStore } from "./state/store";
 import { formatBytes } from "./utils/format";
+import { loadGps } from "./utils/loadGps";
 import { KIND_META, kindCounts } from "./utils/issueKinds";
 import {
   onScanStart,
@@ -31,6 +34,8 @@ import {
   onTimelapseStart,
   onTimelapseProgress,
   onTimelapseDone,
+  onTimelapseScanning,
+  onTimelapseGpuWait,
 } from "./ipc/timelapse";
 import {
   getStartupStatus,
@@ -38,6 +43,7 @@ import {
   onStartupProgress,
   type StartupSnapshot,
 } from "./ipc/startup";
+import { getSpeedUnit } from "./ipc/speedUnit";
 import { StartupSplash } from "./components/StartupSplash";
 
 function App() {
@@ -53,9 +59,21 @@ function App() {
   const librarySummary = useStore((s) => s.librarySummary);
   const reclaimableFilter = useStore((s) => s.reclaimableFilter);
   const setReclaimableFilter = useStore((s) => s.setReclaimableFilter);
+  const currentArchive = useStore((s) => s.currentArchive);
+  const libraryFirstLoadDone = useStore((s) => s.libraryFirstLoadDone);
+  const archiveSwitch = useStore((s) => s.archiveSwitch);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [version, setVersion] = useState("");
   const [startup, setStartup] = useState<StartupSnapshot | null>(null);
+
+  // However the open trip changed: picked, merged, rescanned, or next in line
+  // after a delete.
+  const loadedTrip = useStore((s) =>
+    s.trips.find((t) => t.id === s.loadedTripId),
+  );
+  useEffect(() => {
+    if (loadedTrip) void loadGps(loadedTrip);
+  }, [loadedTrip]);
 
   useEffect(() => {
     getVersion().then(setVersion);
@@ -81,6 +99,11 @@ function App() {
         useStore.setState({ libraryFirstLoadDone: true });
       });
     void useStore.getState().loadUserApplicableTags();
+    getSpeedUnit()
+      .then(({ saved, auto }) =>
+        useStore.setState({ speedUnit: saved === "auto" ? auto : saved }),
+      )
+      .catch((e) => console.error("speed unit not loaded", e));
     void useStore.getState().refreshPlaces();
     // Load ffmpeg path + capabilities eagerly so that by the time the
     // user navigates into TimelapseView the store already reflects the
@@ -118,6 +141,13 @@ function App() {
     unlisteners.push(
       onStartupDone((s) => {
         if (!cancelled) setStartup(s);
+        // Startup runs `flag_missing_outputs`, which flips any
+        // timelapse_jobs row whose output file is missing on disk
+        // from done → failed. Re-pull the jobs list so the Trips
+        // table and Overall coverage reflect those transitions
+        // (otherwise the stale done rows shown at first mount
+        // continue to offer a Play button that 404s).
+        void useStore.getState().refreshTimelapseJobs();
       }),
     );
     getStartupStatus()
@@ -186,6 +216,16 @@ function App() {
   useEffect(() => {
     const unlisteners: Promise<() => void>[] = [];
     unlisteners.push(
+      onTimelapseScanning((active) => {
+        useStore.setState({ timelapseScanning: active });
+      }),
+    );
+    unlisteners.push(
+      onTimelapseGpuWait((waiting) => {
+        useStore.setState({ timelapseGpuWaiting: waiting });
+      }),
+    );
+    unlisteners.push(
       onTimelapseStart((e) => {
         useStore.setState({
           timelapseRunning: true,
@@ -194,6 +234,7 @@ function App() {
             total: e.total,
             done: 0,
             failed: 0,
+            inProgress: 0,
             currentTripId: null,
             currentTier: null,
             currentChannel: null,
@@ -211,11 +252,20 @@ function App() {
       onTimelapseDone((result) => {
         useStore.setState({
           timelapseRunning: false,
+          timelapseScanning: false,
           timelapseLastResult: result,
         });
         // Jobs list may have new rows — refresh so the trip table
         // reflects the latest statuses.
         void useStore.getState().refreshTimelapseJobs();
+        // The rebuild also persisted fresh trip-stitched GPS. Re-load it
+        // for the trip currently open so the map + speed graph populate
+        // immediately, instead of staying empty until the user closes
+        // and reopens the trip.
+        const { loadedTripId } = useStore.getState();
+        if (loadedTripId) {
+          void useStore.getState().refreshTripGps(loadedTripId);
+        }
       }),
     );
     return () => {
@@ -229,10 +279,39 @@ function App() {
   const issuesOpen = mainView === "issues";
   const issueBreakdown = kindCounts(scanErrors);
 
+  // Keep the splash up until both backend startup work AND the initial
+  // library scan have completed. The scan can run for several seconds
+  // on a big archive, and the sidebar's small "Loading library…" hint
+  // is easy to miss on a large display — meanwhile Import from SD and
+  // Open archive would otherwise be live and could race against the
+  // in-flight scan. `libraryLoading` is gated on `currentArchive` so
+  // we don't flash a splash before hydration tells us there's an
+  // archive to load.
+  //
+  // Switching archives shows it too. The old trips stay in the sidebar
+  // until the new ones are read, and must not be used with the new archive.
+  const libraryLoading =
+    (currentArchive != null && !libraryFirstLoadDone) ||
+    archiveSwitch?.phase === "scanning";
+  const openingArchive =
+    archiveSwitch?.phase === "opening" ? archiveSwitch.name : null;
+  const startupRunning = !!(startup && !startup.done);
+  const showSplash = startupRunning || libraryLoading || openingArchive !== null;
+
   return (
+    <>
+    {/* Outside the gate and above the splash: whether the window can be
+        seen at all has to be settled before anything else. */}
+    <VideoDisplayTrial />
     <HevcSupportGate>
     <>
-    {startup && !startup.done && <StartupSplash snapshot={startup} />}
+    {showSplash && (
+      <StartupSplash
+        snapshot={startup ?? { tasks: [], done: false }}
+        libraryLoading={libraryLoading}
+        openingArchive={openingArchive}
+      />
+    )}
     <div className="flex h-full">
       <aside className="flex w-72 flex-col border-r border-neutral-800">
         <header className="flex flex-col gap-3 border-b border-neutral-800 p-3">
@@ -290,8 +369,8 @@ function App() {
           )}
           {status === "ready" && trips.length === 0 && (
             <div className="rounded-md bg-yellow-950 px-2 py-1 text-xs text-yellow-300">
-              No trips found in this folder. Check that it contains Wolf Box
-              MP4 files with _F/_I/_R naming.
+              No trips found in this folder. Check that it contains MP4 or MOV
+              files from a supported dashcam, with their original names.
             </div>
           )}
           {error && (
@@ -331,10 +410,12 @@ function App() {
             <IssuesView />
           ) : mainView === "scan" ? (
             <ScanView />
-          ) : mainView === "review" ? (
-            <ReviewView />
+          ) : mainView === "manage" ? (
+            <ManageView />
           ) : mainView === "places" ? (
             <PlacesView />
+          ) : mainView === "settings" ? (
+            <SettingsView />
           ) : mainView === "timelapse" ? (
             <TimelapseView />
           ) : (
@@ -352,6 +433,7 @@ function App() {
     <UpdateChecker />
     </>
     </HevcSupportGate>
+    </>
   );
 }
 

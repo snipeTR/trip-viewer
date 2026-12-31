@@ -1,6 +1,6 @@
 //! Video-analysis pipeline. Each `Scan` examines one segment and emits
 //! zero or more neutral, descriptive tags that get persisted to the DB
-//! and surfaced in the UI (timeline bands, sidebar counts, review view).
+//! and surfaced in the UI (timeline bands, sidebar counts, Manage tab).
 //!
 //! Build-order note: this task (5) ships a synchronous runner only. Task
 //! 7 refactors `start_scan` into a tokio supervisor with cost-tier
@@ -23,6 +23,7 @@ pub mod coverage;
 pub mod ee_normalize;
 pub mod gps_place;
 pub mod gps_stationary;
+pub mod trip_places;
 pub mod worker;
 
 /// Shared cancel flag visible to both the worker loop and individual

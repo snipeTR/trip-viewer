@@ -1,0 +1,86 @@
+name: Build and test
+
+# Compiles and tests the app on Windows and Linux, so a break shows up on the
+# push that caused it instead of on release day. macOS is tested on our own Mac
+# by scripts/mac-test.sh, because GitHub often has no Mac free. Keep its steps
+# in step with the Rust job here. Builds no installers and uses no secrets;
+# release.yml covers packaging and signing.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+
+      - run: npm ci
+
+      - name: Type-check and build
+        run: npm run build
+
+      - run: npm test
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: bash scripts/ci-linux-deps.sh
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: npm ci
+
+      # Tauri embeds dist/ at compile time, so this has to come before cargo.
+      - run: npm run build
+
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -W clippy::all -D warnings
+
+      # Still worth knowing when clippy has already failed the job.
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Test a library on a mapped network drive
+        if: ${{ !cancelled() && matrix.platform == 'windows-latest' }}
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml mapped_network_drive -- --ignored --nocapture

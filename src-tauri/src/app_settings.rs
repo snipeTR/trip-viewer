@@ -53,6 +53,17 @@ pub struct AppSettings {
     /// archives can have each migrate independently.
     #[serde(default)]
     pub cross_os_migrated_archives: Vec<String>,
+    /// How WebKit puts video on screen (Linux only). See `video_display`.
+    #[serde(default)]
+    pub video_display: crate::video_display::VideoDisplay,
+    /// Set while a change to `video_display` is waiting to be confirmed.
+    #[serde(default)]
+    pub video_display_trial: Option<crate::video_display::Trial>,
+    #[serde(default)]
+    pub speed_unit: crate::speed_unit::SpeedUnit,
+    /// See `import/unfinished.rs`.
+    #[serde(default)]
+    pub trash_unfinished_clips: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

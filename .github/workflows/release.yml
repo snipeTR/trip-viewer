@@ -8,6 +8,8 @@ jobs:
   build:
     permissions:
       contents: write
+    # macOS is built by scripts/mac-release.sh, because GitHub can take hours to
+    # find a free Mac.
     strategy:
       fail-fast: false
       matrix:
@@ -15,10 +17,6 @@ jobs:
           - platform: windows-latest
             args: ''
           - platform: ubuntu-22.04
-            args: ''
-          - platform: macos-15-intel    # Intel (x86_64) — macos-13 was retired 2025-12-08
-            args: ''
-          - platform: macos-latest      # Apple Silicon (aarch64)
             args: ''
     runs-on: ${{ matrix.platform }}
 
@@ -33,21 +31,7 @@ jobs:
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt update
-          sudo apt install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            pkg-config \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            file \
-            gstreamer1.0-libav \
-            gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-ugly
+        run: bash scripts/ci-linux-deps.sh
 
       - run: npm ci
 
@@ -72,7 +56,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'Trip Viewer v__VERSION__'
-          releaseBody: 'Download the `.exe` (Windows), `.AppImage` (Linux), or `.dmg` (macOS) below to install or update.'
+          releaseBody: 'Download the `.exe` (Windows), `.AppImage` (Linux), or `.dmg` (macOS) below to install or update. Trip Viewer is built by [these contributors](https://github.com/chrisl8/trip-viewer#contributors).'
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
@@ -81,3 +65,26 @@ jobs:
       - name: Verify updater artifact signature
         shell: bash
         run: bash scripts/verify-updater.sh
+
+  flatpak:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/flatpak.yml
+
+  # Waits for `build`, which creates the draft release. Leaves latest.json
+  # alone: a Flatpak can't update itself, and the other builds read that file.
+  attach-flatpak:
+    needs: [build, flatpak]
+    if: ${{ !cancelled() && needs.flatpak.result == 'success' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: flatpak
+
+      - name: Attach to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" ./*.flatpak --clobber --repo "$GITHUB_REPOSITORY"

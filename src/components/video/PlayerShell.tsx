@@ -3,52 +3,38 @@ import { useSyncEngine } from "../../engine/useSyncEngine";
 import { useStore } from "../../state/store";
 import type { Channel, Segment } from "../../types/model";
 import {
-  LABEL_FRONT,
-  LABEL_INTERIOR,
-  LABEL_REAR,
-} from "../../types/model";
-import {
   concatToFile,
   parseCurveJson,
   type CurveSegment,
 } from "../../utils/speedCurve";
+import { channelLabel, compareChannels } from "../../utils/timelapseChannels";
 import {
   activeSegmentAtConcatTime,
   computeTripTime,
+  fallbackCurveForTier,
   seekTripTime,
 } from "../../utils/tripTime";
 import { KeyboardShortcuts } from "../controls/KeyboardShortcuts";
 import { TransportControls } from "../controls/TransportControls";
 import { DriftHud } from "../hud/DriftHud";
 import { MapPanel } from "../map/MapPanel";
-import { SegmentTagBar } from "../review/SegmentTagBar";
+import { SegmentTagBar } from "../manage/SegmentTagBar";
+import { TripTagBar } from "../manage/TripTagBar";
 import { Timeline } from "../timeline/Timeline";
 import { WelcomePanel } from "../welcome/WelcomePanel";
+import { decideShowMap } from "./decideShowMap";
+import { hasSurroundView } from "./surroundLayout";
 import { VideoGrid } from "./VideoGrid";
-
-/** Map the backend's F/I/R channel code to the frontend's canonical
- *  label. Tier synthesis uses this to build Channel objects whose
- *  labels match the existing UI (primaryChannel, SegmentTagBar). */
-function channelLabelFromCode(code: string): string {
-  switch (code) {
-    case "F":
-      return LABEL_FRONT;
-    case "I":
-      return LABEL_INTERIOR;
-    case "R":
-      return LABEL_REAR;
-    default:
-      return code;
-  }
-}
 
 export function PlayerShell() {
   // Single map of label → <video> element, populated by callback refs in
   // VideoGrid. Stable across renders so useSyncEngine's deps array doesn't
   // churn. Keyed by channel label so it works for any channel count.
   const channelRefs = useRef<Map<string, HTMLVideoElement | null>>(new Map());
+  const toggleAllFullscreenRef = useRef<(() => void) | null>(null);
   const shouldAutoPlay = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
+  const originalSeek = useRef<{ tripId: string; segmentId: string; time: number } | null>(null);
   // True when we entered the current tier mode automatically because
   // playback (or a seek, or a trip load) crossed into a tombstone span
   // in Original mode. The flip-back effect uses this to switch back
@@ -59,6 +45,7 @@ export function PlayerShell() {
   const sourceMode = useStore((s) => s.sourceMode);
   const activeSpeedCurve = useStore((s) => s.activeSpeedCurve);
   const timelapseJobs = useStore((s) => s.timelapseJobs);
+  const tripGpsByTrip = useStore((s) => s.tripGpsByTrip);
 
   // The "real" current segment — from the trip's segment list, based
   // on store.activeSegmentId. Drives SegmentTagBar and MapPanel in
@@ -79,6 +66,14 @@ export function PlayerShell() {
   });
 
   const trip = useStore((s) => s.trips.find((t) => t.id === s.loadedTripId));
+  const activeSegmentId = useStore((s) => s.activeSegmentId);
+  useEffect(() => {
+    const target = originalSeek.current;
+    if (target && (target.tripId !== trip?.id || target.segmentId !== activeSegmentId)) {
+      originalSeek.current = null;
+      shouldAutoPlay.current = false;
+    }
+  }, [trip?.id, activeSegmentId]);
 
   // In tiered mode we feed VideoGrid (and useSyncEngine) a synthetic
   // Segment whose id is stable across virtual-segment boundaries.
@@ -100,13 +95,12 @@ export function PlayerShell() {
     );
     if (jobs.length === 0) return null;
 
-    // Build channels in F → I → R order regardless of job-row order.
-    const order = ["F", "I", "R"];
+    // Build channels in the canonical order regardless of job-row order.
     const ordered = [...jobs].sort(
-      (a, b) => order.indexOf(a.channel) - order.indexOf(b.channel),
+      (a, b) => compareChannels(a.channel, b.channel),
     );
     const channels: Channel[] = ordered.map((j) => ({
-      label: channelLabelFromCode(j.channel),
+      label: channelLabel(j.channel),
       filePath: j.outputPath as string,
       width: null,
       height: null,
@@ -150,10 +144,47 @@ export function PlayerShell() {
     [activeSegmentForVideo],
   );
 
+  // Per-channel speed curves for the active tier, keyed by label. The
+  // master's curve drives the trip clock; a slave's (possibly gappy)
+  // curve drives its coverage hold + black overlay. Empty in Original
+  // mode. Stable per tier (recomputed only when the tier/jobs change),
+  // so the engine captures it correctly on rebuild.
+  const channelCurves = useMemo(() => {
+    const m = new Map<string, CurveSegment[]>();
+    if (sourceMode === "original" || !trip) return m;
+    const tier = sourceMode;
+    for (const j of timelapseJobs) {
+      if (
+        j.tripId === trip.id &&
+        j.tier === tier &&
+        j.status === "done" &&
+        j.outputPath
+      ) {
+        const curve =
+          parseCurveJson(j.speedCurveJson ?? null) ??
+          fallbackCurveForTier(trip, tier);
+        if (curve) m.set(channelLabel(j.channel), curve);
+      }
+    }
+    return m;
+  }, [sourceMode, trip, timelapseJobs]);
+
+  const takeOriginalSeek = useCallback((segmentId: string, consume = false) => {
+    const target = originalSeek.current;
+    const state = useStore.getState();
+    if (!target || target.tripId !== state.loadedTripId ||
+        target.segmentId !== segmentId || state.activeSegmentId !== segmentId ||
+        state.sourceMode !== "original") return null;
+    if (consume) originalSeek.current = null;
+    return target.time;
+  }, []);
+
   const engine = useSyncEngine(
     channelRefs,
     channelLabels,
     activeSegmentForVideo?.id ?? null,
+    channelCurves,
+    takeOriginalSeek,
   );
 
   /**
@@ -195,26 +226,39 @@ export function PlayerShell() {
       // 2. Resolve the new mode's curve (tier) or clear it (Original).
       let newCurve: CurveSegment[] | null = null;
       if (newMode !== "original") {
-        // Pull any done job's curve for (trip, tier). All three
-        // channels of a given tier share the same curve by design.
-        const job = state.timelapseJobs.find(
-          (j) =>
-            j.tripId === trip.id &&
-            j.tier === newMode &&
-            j.status === "done" &&
-            j.speedCurveJson,
-        );
-        newCurve = parseCurveJson(job?.speedCurveJson ?? null);
-        if (!newCurve) {
-          // Legacy row (pre-curve column) — can't play tiered safely.
-          // User will rebuild-all after this change ships, so this
-          // fallback path shouldn't hit in normal use.
+        // The trip clock follows the MASTER channel's curve, which must
+        // be full-coverage. The master is the first present channel in
+        // canonical order (matching the synthetic tier segment), and the
+        // front camera always spans the whole trip. Per-channel slave
+        // curves (which may be gappy) are loaded separately into the
+        // engine via `channelCurves`.
+            const masterJob = state.timelapseJobs
+          .filter(
+            (j) =>
+              j.tripId === trip.id &&
+              j.tier === newMode &&
+              j.status === "done" &&
+              j.outputPath,
+          )
+          .sort((a, b) => compareChannels(a.channel, b.channel))[0];
+        if (!masterJob) {
           console.warn(
-            `[player] ${newMode} has no speed curve for trip ${trip.id}; staying on ${oldMode}`,
+            `[player] no done ${newMode} timelapse for trip ${trip.id}; staying on ${oldMode}`,
+          );
+          return;
+        }
+        newCurve =
+          parseCurveJson(masterJob.speedCurveJson ?? null) ??
+          fallbackCurveForTier(trip, newMode);
+        if (!newCurve) {
+          console.warn(
+            `[player] could not build a curve for ${newMode} on trip ${trip.id}; staying on ${oldMode}`,
           );
           return;
         }
       }
+
+      originalSeek.current = null;
 
       // 3. Compute the target in the new mode.
       if (newMode === "original") {
@@ -382,13 +426,13 @@ export function PlayerShell() {
   // Auto-play after segment advance, cross-segment seek, or source switch.
   useEffect(() => {
     if (!engine) return;
-    if (shouldAutoPlay.current) {
-      shouldAutoPlay.current = false;
-      void engine.play();
-    }
     if (pendingSeekRef.current !== null) {
       engine.seek(pendingSeekRef.current);
       pendingSeekRef.current = null;
+    }
+    if (shouldAutoPlay.current) {
+      shouldAutoPlay.current = false;
+      void engine.play();
     }
   }, [engine]);
 
@@ -479,14 +523,23 @@ export function PlayerShell() {
           // surface an error on the empty-channels segment.
         }
         const currentSegId = activeSegmentId ?? trip.segments[0]?.id;
-        if (target.activeSegmentId === currentSegId) {
+        const inFlight = currentSegId != null && takeOriginalSeek(currentSegId) !== null;
+        if (target.activeSegmentId === currentSegId && !inFlight) {
           engine?.seek(target.segmentLocalTime);
-        } else {
-          pendingSeekRef.current = target.segmentLocalTime;
-          if (isPlaying) shouldAutoPlay.current = true;
+        } else if (target.activeSegmentId !== null) {
+          // Publish the segment and its requested local time together so
+          // the timeline and GPS never see the start of the destination clip.
+          originalSeek.current = {
+            tripId: trip.id,
+            segmentId: target.activeSegmentId,
+            time: target.segmentLocalTime,
+          };
+          shouldAutoPlay.current =
+            isPlaying || ((inFlight || pendingSeekRef.current !== null) && shouldAutoPlay.current);
+          pendingSeekRef.current = null;
           useStore.setState({
             activeSegmentId: target.activeSegmentId,
-            currentTime: 0,
+            currentTime: target.segmentLocalTime,
           });
         }
       } else {
@@ -500,7 +553,7 @@ export function PlayerShell() {
         }
       }
     },
-    [engine, onSourceChange],
+    [engine, onSourceChange, takeOriginalSeek],
   );
 
   // Auto-fallback to a tier when Original mode is unplayable for the
@@ -517,7 +570,6 @@ export function PlayerShell() {
   //
   // Picks the lowest available tier (8x → 16x → 60x) — that's what the
   // user is most likely to have encoded if only partial coverage exists.
-  const activeSegmentId = useStore((s) => s.activeSegmentId);
   useEffect(() => {
     if (!trip || sourceMode !== "original") return;
     const archiveOnly = trip.archiveOnly === true;
@@ -542,6 +594,11 @@ export function PlayerShell() {
     }
   }, [trip, sourceMode, timelapseJobs, activeSegmentId, onSourceChange]);
 
+  const toggleAllFullscreen = useCallback(
+    () => toggleAllFullscreenRef.current?.(),
+    [],
+  );
+
   // No trip loaded — render the orientation panel instead of an empty
   // VideoGrid + MapPanel (which used to leave a "No GPS data" dead
   // column on the right and shift the layout once a trip arrived).
@@ -560,9 +617,16 @@ export function PlayerShell() {
   const gpsSupported =
     activeSegmentForUi?.gpsSupported ?? trip?.gpsSupported ?? true;
   const archiveOnly = trip?.archiveOnly === true;
-  // Archive-only trips have no MapPanel because GPS lives with the
-  // source segments, not the timelapse. Always collapse the map slot.
-  const showMap = gpsSupported && !archiveOnly;
+  // Decision rule is in a separate pure function so it's unit-tested
+  // independently of React — see `decideShowMap` for the precedence.
+  // Archive-only trips show the map iff their stitched GPS was
+  // persisted in `trip_gps` (commit de1acb4); older archive-only
+  // trips collapse the map slot because there's no GPS source left.
+  const showMap = decideShowMap({
+    gpsSupported,
+    archiveOnly,
+    archivedGpsPointCount: tripGpsByTrip[trip.id]?.length ?? 0,
+  });
   const gridCols = showMap ? "grid-cols-[2fr_1fr_1fr]" : "grid-cols-[3fr_1fr]";
 
   return (
@@ -571,23 +635,36 @@ export function PlayerShell() {
         <VideoGrid
           channelRefs={channelRefs}
           activeSegment={activeSegmentForVideo}
+          positioning={sourceMode === "original" && activeSegmentForVideo !== null &&
+            takeOriginalSeek(activeSegmentForVideo.id) !== null}
+          toggleAllFullscreenRef={toggleAllFullscreenRef}
         />
-        {showMap && <MapPanel activeSegment={activeSegmentForUi} />}
+        {showMap && <MapPanel activeSegment={activeSegmentForUi} onSeekTripTime={seekToTripTime} />}
         <DriftHud />
       </div>
       {!gpsSupported && activeSegmentForUi && (
         <div className="border-t border-neutral-800 bg-neutral-950 px-4 py-1 text-xs text-neutral-500">
-          This camera model doesn&rsquo;t record GPS data.
+          This clip has no GPS data.
         </div>
       )}
       <div className="border-t border-neutral-800 bg-neutral-950">
+        <TripTagBar tripId={trip.id} />
         {activeSegmentForUi && <SegmentTagBar segment={activeSegmentForUi} />}
         <div className="px-4 pt-1">
           <Timeline onSeekTripTime={seekToTripTime} />
         </div>
       </div>
-      <TransportControls engine={engine} onSourceChange={onSourceChange} />
-      <KeyboardShortcuts engine={engine} />
+      <TransportControls
+        engine={engine}
+        onSourceChange={onSourceChange}
+        hasSurroundView={hasSurroundView(channelLabels)}
+        onAllFullscreen={
+          (activeSegmentForVideo?.channels.length ?? 0) > 1
+            ? toggleAllFullscreen
+            : undefined
+        }
+      />
+      <KeyboardShortcuts engine={engine} onAllFullscreen={toggleAllFullscreen} />
     </div>
   );
 }

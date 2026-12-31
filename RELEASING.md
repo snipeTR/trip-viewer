@@ -1,8 +1,8 @@
 # Releasing Trip Viewer
 
-Pushing a version tag (e.g. `v0.2.0`) to the GitHub mirror triggers a GitHub Actions workflow that builds a Windows NSIS installer and a Linux AppImage, signs both for the auto-updater, and creates a draft release with the installers and update manifest attached. You review the draft, edit the release notes if desired, and publish it.
+Pushing a version tag (e.g. `v0.2.0`) to the GitHub mirror triggers a GitHub Actions workflow that builds a Windows NSIS installer and a Linux AppImage, signs both for the auto-updater, and creates a draft release with the installers and update manifest attached. The macOS versions are built on your own Mac and added to that draft with `scripts/mac-release.sh`. You review the draft, edit the release notes if desired, and publish it.
 
-> **Flatpak:** a Flathub distribution is planned but **not part of this release workflow**. There is no Flathub manifest repo yet; AppImage is the only Linux artifact the CI produces. When Flatpak is added, it will ship out-of-band via Flathub (which manages its own updates), not from this repo's GitHub Actions.
+> **Flatpak:** the same workflow builds a `.flatpak` with `flatpak/build.sh` and attaches it to the draft. It isn't on Flathub and isn't in `latest.json`; users download new versions from the Releases page.
 
 ## One-time setup
 
@@ -36,25 +36,61 @@ Go to [github.com/chrisl8/trip-viewer](https://github.com/chrisl8/trip-viewer) >
 
 `GITHUB_TOKEN` is provided automatically by GitHub Actions.
 
-### 3. Rotating the updater signing key
+### 3. Signing secrets on the Mac that builds releases
+
+`scripts/mac-release.sh` needs Xcode, Rust with both Apple targets (`rustup target add x86_64-apple-darwin aarch64-apple-darwin`), Node, Homebrew and a logged-in `gh`. Then run this once, in Terminal on the Mac's own screen, because exporting the certificate shows a dialog:
+
+```bash
+bash scripts/mac-release.sh setup
+```
+
+If you have the certificate as a `.p12` file, add its path to the end, and it works over ssh too. It asks for the Apple ID, an app-specific password, and the updater key with its password.
+
+The secrets are stored in `~/.trip-viewer-release`, not in the login keychain, which ssh can't use. Anything running under your account on that Mac can use them. Run setup again after changing any of them. To remove them, delete that folder.
+
+### 4. Rotating the updater signing key
 
 **Rotation invalidates auto-update for every existing install.** A shipped binary embeds one pubkey forever; the new key's signatures cannot be verified by anything built with the old pubkey. So only rotate when you must (lost key, compromised key, or cleaning up a broken deployment like v0.1.14 — see commit `4e97198`), and plan the rollout:
 
 1. Generate the new keypair with `npx tauri signer generate -w ~/.tauri/trip-viewer.key -f`.
 2. Replace the `pubkey` in `src-tauri/tauri.conf.json` with the contents of the new `.key.pub`.
-3. Update both GitHub secrets (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) **before** pushing the config change.
+3. Update both GitHub secrets (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) **before** pushing the config change, and run `mac-release.sh setup` again.
 4. Before tagging the first release with the new key, run `bash scripts/check-signing-key.sh` locally (or rely on the release-workflow preflight) to confirm key and config agree. The preflight fails the release job in seconds if they don't.
 5. The first release after rotation must include a manual-reinstall callout in its GitHub Release notes — existing installs cannot auto-update across the rotation. Suggested wording:
    > **One-time manual update required if you are on an older build.** The auto-updater signing key was rotated; your current install can't verify new signatures. Download the installer below and run it once; auto-updates will work normally from that point on.
 
 ## Before tagging: pre-flight check
 
-Two checks run automatically on every push to `main` and every PR, in the `Verify updater (dry run)` workflow:
+Two workflows run automatically on pushes to `main` and on PRs. Before tagging, `Build and test` must be green on `main`, and so must the latest `Verify updater (dry run)`, which only runs when the updater files change. A new push cancels older runs of the same workflow on that branch.
+
+**`Build and test`** compiles the app and runs clippy and all tests on Windows and Linux. It skips changes that only touch Markdown files, and it doesn't build installers. See [github.com/chrisl8/trip-viewer/actions/workflows/ci.yml](https://github.com/chrisl8/trip-viewer/actions/workflows/ci.yml).
+
+**Mac checks** run on your own Mac, because GitHub often has none free. `npm run release` runs them before it changes anything, and stops if they fail. If you work on another computer, tell it once per clone which Mac to use over ssh:
+
+```bash
+git config tripviewer.mac <ssh name>
+```
+
+Without a Mac, release with `npm run release <version> -- --skip-mac-tests`. Contributors never need one.
+
+To run them yourself:
+
+```bash
+bash scripts/mac-test.sh main
+```
+
+It downloads that branch from GitHub into a temporary folder, runs clippy and all tests, checks that the Intel target compiles, and ends with `ALL MAC CHECKS PASSED`. It takes about two minutes. It needs Rust with both Apple targets and Node, but no signing secrets.
+
+Nothing starts them for a pull request, so run them before merging one, with `refs/pull/<number>/merge` in place of `main`. That runs its code under your account on the Mac that holds the signing secrets, so read a stranger's pull request first.
+
+**`Verify updater (dry run)`** runs when `scripts/verify-updater.sh`, `scripts/check-signing-key.sh`, `src-tauri/tauri.conf.json` or the workflow itself changes. You can also start it by hand from the Actions tab. It makes two checks:
 
 - Signs and verifies a throwaway stub artifact end-to-end via `scripts/verify-updater.sh`.
 - Exercises `scripts/check-signing-key.sh` against a throwaway tauri-generated keypair — the same script the release workflow runs against the real GitHub secret before building.
 
 If that job is green on `main`, both the preflight and the post-build verify step on a tag push will also be green. Check it at [github.com/chrisl8/trip-viewer/actions/workflows/verify-dry-run.yml](https://github.com/chrisl8/trip-viewer/actions/workflows/verify-dry-run.yml) before tagging.
+
+**`Flatpak`** doesn't run on pushes. After changing `flatpak/` or anything the sandbox affects, run it by hand from the Actions tab and download the artifact to test. A new GNOME runtime comes out about every six months; update the version in both `flatpak/build.sh` and `.github/workflows/flatpak.yml`.
 
 You can also run the post-build verify locally after `npm run tauri build`:
 
@@ -91,9 +127,31 @@ If the working tree is dirty or you're on the wrong branch, the script bails bef
 
 The Action takes ~7-8 minutes. Monitor it at [github.com/chrisl8/trip-viewer/actions](https://github.com/chrisl8/trip-viewer/actions).
 
+### Build the macOS versions
+
+Run this on the Mac as soon as the tag is on GitHub. It doesn't need to wait for the Action:
+
+```bash
+bash scripts/mac-release.sh build vX.Y.Z --upload
+```
+
+It builds, signs, notarizes and checks the Apple Silicon and Intel versions. Then it waits for GitHub's Windows and Linux builds, adds the Mac files to the draft, and adds the Mac entries to `latest.json`. **Don't publish before it says "Added to the draft"**, or Mac users won't be offered the update. Without `--upload`, it changes nothing on GitHub and leaves the files in `~/.trip-viewer-release/vX.Y.Z`.
+
+If you re-run the release Action afterwards, run this again too.
+
 ### Review and publish
 
 The Action creates a **draft release**. Go to [github.com/chrisl8/trip-viewer/releases](https://github.com/chrisl8/trip-viewer/releases), edit the release notes if desired, and click **Publish release**.
+
+**Credit everyone whose code is in the release.** Thank them by GitHub name next to their change, and list them under a **Contributors** heading near the top of the notes. Add new people to Contributors in the README, and to the line above its screenshot, before tagging. To see who they are:
+
+```bash
+git shortlog -sn vPREVIOUS..main
+```
+
+Commits don't always show the GitHub name, so check the pull request. Include people whose pull request was reworked instead of merged.
+
+Credit people who shared samples, tested or suggested a change too. Look through the issues for them, because the commits don't name them.
 
 The draft will have these assets attached:
 
@@ -104,12 +162,18 @@ The draft will have these assets attached:
 
 **Linux:**
 
-- `trip-viewer_X.Y.Z_amd64.AppImage` — the AppImage (single-file binary, GStreamer plugins bundled)
-- `trip-viewer_X.Y.Z_amd64.AppImage.sig` — updater signature
+- `Trip.Viewer_X.Y.Z_amd64.AppImage` — the AppImage (single-file binary, GStreamer plugins bundled)
+- `Trip.Viewer_X.Y.Z_amd64.AppImage.sig` — updater signature
+- `trip-viewer_X.Y.Z_x86_64.flatpak` — the Flatpak, added last, once the other builds have finished
+
+**macOS** (from `mac-release.sh`):
+
+- `Trip.Viewer_X.Y.Z_aarch64.dmg` and `Trip.Viewer_X.Y.Z_x64.dmg` — Apple Silicon and Intel
+- `Trip.Viewer_aarch64.app.tar.gz` and `Trip.Viewer_x64.app.tar.gz`, each with a `.sig` — used by the auto-updater
 
 **Shared:**
 
-- `latest.json` — auto-update manifest (contains signed URLs for both platforms)
+- `latest.json` — auto-update manifest (8 entries: two each for Windows, Linux, Apple Silicon and Intel)
 
 ## How the auto-updater works
 
@@ -123,7 +187,7 @@ If a newer version is available, a toast notification appears in the bottom-righ
 
 The updater only checks published (non-draft) releases.
 
-On Linux (AppImage), the updater downloads the new AppImage, replaces the current binary on disk, and restarts. This works when the user launched the AppImage from a writable location; if it was installed read-only (e.g. inside `/opt` or via an integration tool), the updater will surface the error and the user can download manually from the Releases page. When a Flatpak build is eventually added, auto-update will be disabled inside the Flatpak — Flathub handles updates for sandboxed installs.
+On Linux (AppImage), the updater downloads the new AppImage, replaces the current binary on disk, and restarts. This works when the user launched the AppImage from a writable location; if it was installed read-only (e.g. inside `/opt` or via an integration tool), the updater will surface the error and the user can download manually from the Releases page. Inside the Flatpak, which can't replace itself, the button is "Download" and opens the Releases page.
 
 ## Code signing (future)
 
@@ -159,7 +223,7 @@ The NSIS installer should be ~3-6 MB. If it's much larger, check that `bundle.ta
 
 ### Linux build fails on the GitHub runner
 
-The Ubuntu job in `.github/workflows/release.yml` installs `webkit2gtk-4.1`, `gstreamer1.0-libav`, `gstreamer1.0-plugins-bad`, and the rest of Tauri's Linux build deps before running `tauri-action`. If the build fails during system-dep install, check whether the base Ubuntu image version still ships WebKit2GTK 4.1 — Tauri v2 needs 4.1, not the older 4.0. As of this release we target `ubuntu-22.04`.
+The Ubuntu job in `.github/workflows/release.yml` runs `scripts/ci-linux-deps.sh`, which installs `webkit2gtk-4.1`, `gstreamer1.0-libav`, `gstreamer1.0-plugins-bad`, and the rest of Tauri's Linux build deps before running `tauri-action`. If the build fails during system-dep install, check whether the base Ubuntu image version still ships WebKit2GTK 4.1 — Tauri v2 needs 4.1, not the older 4.0. As of this release we target `ubuntu-22.04`.
 
 ### AppImage won't start on user's machine
 

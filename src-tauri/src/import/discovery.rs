@@ -1,8 +1,11 @@
+// SD-card detection isn't implemented on macOS yet, so nothing calls these there.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use crate::error::AppError;
 use crate::import::types::ImportSource;
-use crate::scan::naming::CameraKind;
+use crate::scan::naming::{self, CameraKind};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// Wolf Box dashcam folder names. A drive is a Wolf Box SD card if its
@@ -26,13 +29,9 @@ const WOLFBOX_MIN_MATCH: usize = 3;
 const THINKWARE_FOLDERS: &[&str] = &["cont_rec", "evt_rec", "manual_rec", "parking_rec"];
 const THINKWARE_MIN_MATCH: usize = 2;
 
-/// 70mai folder names (A810 + RC12). The card holds capitalized mode
-/// folders at the root; `detect_dashcam_kind` lowercases names before
-/// comparing. The threshold is 4 of 5 — the `Normal`/`Event`/`Parking`/
-/// `Lapse` quartet is a very distinctive signature, but we don't require
-/// `Photo` since a user may have cleared it.
-const SEVENTYMAI_FOLDERS: &[&str] = &["normal", "event", "parking", "lapse", "photo"];
-const SEVENTYMAI_MIN_MATCH: usize = 4;
+/// Folders a 70mai card keeps each camera's clips in, inside `Normal` and
+/// others whose names we haven't all seen.
+const MAI70_CAMERA_FOLDERS: &[&str] = &["front", "rear", "back", "cabin"];
 
 /// System directories to skip during file counting.
 const SKIPPED_DIRS: &[&str] = &["system volume information", "$recycle.bin"];
@@ -42,9 +41,18 @@ pub(crate) fn is_skipped_dir(name: &str) -> bool {
     SKIPPED_DIRS.iter().any(|&s| s == lower)
 }
 
+/// Should an import leave this folder on the source? A 70mai A410 keeps a small
+/// preview of every front clip in the hidden `Normal/.s_Front`, under the real
+/// clip's name. Not the folder the user picked, which they asked for.
+pub(crate) fn is_left_on_source(entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    entry.file_type().is_dir()
+        && (is_skipped_dir(&name) || (entry.depth() > 0 && name.starts_with(".s_")))
+}
+
 /// Discover removable drives that look like dashcam SD cards. Recognizes
-/// Wolf Box, Thinkware, and 70mai layouts; Miltona's folder structure is
-/// unknown so those cards must be opened manually.
+/// Wolf Box, Thinkware, 70mai and GM layouts; Miltona's folder structure is unknown
+/// so those cards must be opened manually.
 #[cfg(windows)]
 pub fn find_sd_cards() -> Result<Vec<ImportSource>, AppError> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
@@ -212,15 +220,56 @@ pub fn detect_dashcam_kind(path: &Path) -> Option<CameraKind> {
         return Some(CameraKind::Thinkware);
     }
 
-    let seventymai_count = SEVENTYMAI_FOLDERS
-        .iter()
-        .filter(|f| dir_names.iter().any(|d| d == **f))
-        .count();
-    if seventymai_count >= SEVENTYMAI_MIN_MATCH {
-        return Some(CameraKind::SeventyMai);
+    if is_mai70_card(path) {
+        return Some(CameraKind::Mai70);
     }
+    is_gm_card(path).then_some(CameraKind::Gm)
+}
 
-    None
+/// A GM recorder keeps every clip in the card's main folder, so the filenames
+/// are all there is to go by. A library is ruled out, as for 70mai.
+fn is_gm_card(root: &Path) -> bool {
+    !root.join(".tripviewer").exists()
+        && fs::read_dir(root).into_iter().flatten().flatten().any(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && naming::parse_avi(&e.file_name().to_string_lossy()).is_some()
+        })
+}
+
+/// Does this hold `<mode>/<camera>/<70mai clip>`? The names are common words,
+/// so a clip has to be there too. A library kept in a copy of the card has the
+/// same layout, and an import would delete its clips, so that is ruled out.
+fn is_mai70_card(root: &Path) -> bool {
+    let subdirs = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    };
+    let is_library = |dir: &Path| dir.join(".tripviewer").exists();
+    let is_camera = |dir: &PathBuf| {
+        dir.file_name().is_some_and(|n| {
+            MAI70_CAMERA_FOLDERS.contains(&n.to_string_lossy().to_lowercase().as_str())
+        })
+    };
+    let has_clip = |dir: PathBuf| {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            naming::parse(&e.file_name().to_string_lossy())
+                .is_ok_and(|p| p.camera_kind == CameraKind::Mai70)
+        })
+    };
+
+    let modes = subdirs(root);
+    !is_library(root)
+        && !modes.iter().any(|m| is_library(m))
+        && modes
+            .iter()
+            .flat_map(|m| subdirs(m))
+            .filter(is_camera)
+            .any(has_clip)
 }
 
 /// Test if a path is writable by creating and deleting a temp file.
@@ -235,24 +284,31 @@ pub fn is_writable(path: &Path) -> bool {
     }
 }
 
-/// Walk a source directory and count all files (excluding system dirs and PreAllocFiles).
+/// Empty files a Wolf Box creates ahead of time and turns into photos.
+pub(crate) fn is_placeholder(filename: &str) -> bool {
+    filename.starts_with(".PreAllocFile_")
+}
+
+/// Is this a recording or photo? An SD import copies only these, and so only
+/// ever deletes these. Everything else on the card belongs to the camera.
+pub(crate) fn is_footage(filename: &str) -> bool {
+    let ext = Path::new(filename)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase());
+    !is_placeholder(filename)
+        && (matches!(ext.as_deref(), Some("mp4" | "jpg" | "jpeg" | "png"))
+            || naming::parse_avi(filename).is_some())
+}
+
+/// Count the recordings and photos an SD import would copy.
 fn count_files_and_size(root: &Path) -> (u32, u64) {
     let mut count = 0u32;
     let mut total = 0u64;
 
-    for entry in WalkDir::new(root).follow_links(false).into_iter().filter_entry(|e| {
-        if e.file_type().is_dir() {
-            !is_skipped_dir(&e.file_name().to_string_lossy())
-        } else {
-            true
-        }
-    }) {
+    let entries = WalkDir::new(root).follow_links(false).into_iter();
+    for entry in entries.filter_entry(|e| !is_left_on_source(e)) {
         let Ok(entry) = entry else { continue };
-        if entry.file_type().is_file() {
-            let name = entry.file_name().to_string_lossy();
-            if name.starts_with(".PreAllocFile_") {
-                continue;
-            }
+        if entry.file_type().is_file() && is_footage(&entry.file_name().to_string_lossy()) {
             count += 1;
             total += entry.metadata().map(|m| m.len()).unwrap_or(0);
         }
@@ -277,6 +333,20 @@ mod tests {
         fs::create_dir(dir.path().join("rear_norm")).unwrap();
         fs::create_dir(dir.path().join("extra_norm")).unwrap();
         assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::WolfBox));
+    }
+
+    #[test]
+    fn a_gm_card_is_known_by_its_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("holiday.avi"), b"x").unwrap();
+        assert!(detect_dashcam_kind(dir.path()).is_none());
+        let clip = dir.path().join("19068_20261230T102353_FR_NRML_NP.avi");
+        fs::write(clip, b"x").unwrap();
+        assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::Gm));
+        // The other AVI isn't from the camera, so an import leaves it alone.
+        assert_eq!(count_files_and_size(dir.path()), (1, 1));
+        fs::create_dir(dir.path().join(".tripviewer")).unwrap();
+        assert!(detect_dashcam_kind(dir.path()).is_none());
     }
 
     #[test]
@@ -341,30 +411,37 @@ mod tests {
     }
 
     #[test]
-    fn test_seventymai_folder_signature_matches() {
+    fn test_70mai_card_needs_clips_in_camera_folders() {
         let dir = tempfile::tempdir().unwrap();
-        for f in &["Normal", "Event", "Parking", "Lapse", "Photo"] {
-            fs::create_dir(dir.path().join(f)).unwrap();
-        }
-        assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::SeventyMai));
-    }
-
-    #[test]
-    fn test_seventymai_below_threshold() {
-        // Only Normal + Event — below the 4-folder minimum.
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("Normal")).unwrap();
-        fs::create_dir(dir.path().join("Event")).unwrap();
+        let rear = dir.path().join("Normal/Rear");
+        fs::create_dir_all(dir.path().join("Normal/Front")).unwrap();
+        fs::create_dir_all(&rear).unwrap();
+        fs::write(rear.join("holiday.mp4"), "").unwrap();
         assert_eq!(detect_dashcam_kind(dir.path()), None);
+
+        fs::write(rear.join("NO20261218-092259-008512B.MP4"), "").unwrap();
+        assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::Mai70));
     }
 
     #[test]
-    fn test_seventymai_case_insensitive() {
+    fn test_70mai_library_is_not_a_card() {
+        let clip = "NO20261218-092259-008512F.MP4";
+        // Trip Viewer's own layout.
         let dir = tempfile::tempdir().unwrap();
-        for f in &["normal", "EVENT", "Parking", "lapse"] {
-            fs::create_dir(dir.path().join(f)).unwrap();
+        fs::create_dir_all(dir.path().join("Videos")).unwrap();
+        fs::write(dir.path().join("Videos").join(clip), "").unwrap();
+        assert_eq!(detect_dashcam_kind(dir.path()), None);
+
+        // A copy of the card opened as a library, at either level.
+        for library in ["", "Normal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let front = dir.path().join("Normal/Front");
+            fs::create_dir_all(&front).unwrap();
+            fs::write(front.join(clip), "").unwrap();
+            assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::Mai70));
+            fs::create_dir(dir.path().join(library).join(".tripviewer")).unwrap();
+            assert_eq!(detect_dashcam_kind(dir.path()), None, "{library:?}");
         }
-        assert_eq!(detect_dashcam_kind(dir.path()), Some(CameraKind::SeventyMai));
     }
 
     #[test]

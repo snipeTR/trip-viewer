@@ -7,6 +7,7 @@ pub(crate) mod hasher;
 pub(crate) mod logger;
 pub(crate) mod stage;
 pub(crate) mod types;
+pub(crate) mod unfinished;
 pub(crate) mod wipe;
 
 use crate::error::AppError;
@@ -32,6 +33,10 @@ pub struct ImportState {
 }
 
 impl ImportState {
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
     pub fn new() -> Self {
         Self {
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -260,7 +265,8 @@ pub async fn resolve_unknowns(
 ///
 /// `wipe_eligible` controls whether the wipe phase may run on a source
 /// after staging completes. SD-card import passes `true` (the wipe is
-/// the whole point — free the card after verified copy). Folder import
+/// the whole point — free the card after verified copy, by deleting only the
+/// files that were copied). Folder import
 /// passes `false` (the user keeps the original folder; we never touch
 /// it). The wipe is *additionally* gated on `all_verified`, the cancel
 /// flag, and `source.read_only`, regardless of `wipe_eligible`.
@@ -349,7 +355,8 @@ fn run_pipeline(
 
     // Release lock
     release_lock(&lock_path);
-    logger.info("Import complete");
+    let stopped = results.iter().any(|r| r.error.is_some());
+    logger.info(if stopped { "Import ended with errors" } else { "Import complete" });
 
     ImportResult {
         sources: results,
@@ -378,10 +385,14 @@ fn process_source(
         files_staged: 0,
         bytes_staged: 0,
         source_wiped: false,
+        files_left: 0,
+        unreadable: vec![],
         read_only: source.read_only,
         videos_moved: 0,
         photos_moved: 0,
         dups_skipped: 0,
+        avis_kept: 0,
+        unfinished_trashed: 0,
         unknown_files: 0,
         no_files: false,
         earliest_date: None,
@@ -391,36 +402,82 @@ fn process_source(
     };
 
     // Phase 1: Stage
-    let manifest = match stage::stage_source(source, root_path, cancel_flag, app, logger) {
+    // An SD card's settings and other files stay on the card, so only
+    // footage is copied. A folder import offers every file.
+    let footage_only = wipe_eligible;
+    let stage::Staged { manifest, left_out: files_left, unreadable } = match stage::stage_source(
+        source,
+        root_path,
+        footage_only,
+        cancel_flag,
+        app,
+        logger,
+    ) {
         Ok(m) => m,
         Err(e) => {
-            result.error = Some(e.to_string());
+            let e = match e {
+                AppError::Internal(why) => why,
+                e => e.to_string(),
+            };
+            logger.error(&format!("Import of {} stopped: {e}", source.label));
+            result.error = Some(e);
             return result;
         }
     };
+    result.unreadable = unreadable;
+
+    if wipe_eligible {
+        result.files_left = files_left;
+    }
+
+    // Before anything is deleted, and even without new clips: the camera
+    // overwrites its log, and it may hold routes of clips imported earlier.
+    let gps_saved = save_gps_logs(Path::new(&source.path), root_path, app, logger);
+    if let Err(e) = &gps_saved {
+        let kept = if wipe_eligible { " Nothing was removed from the card." } else { "" };
+        logger.warn(&format!("Saving the GPS log failed: {e}"));
+        result
+            .warnings
+            .push(format!("The camera's GPS log couldn't be saved: {e}.{kept}"));
+    }
 
     if manifest.is_empty() {
-        result.no_files = true;
+        if result.unreadable.is_empty() {
+            result.no_files = true;
+        } else {
+            result.error = Some("None of the files could be read.".into());
+        }
         return result;
     }
 
     result.files_staged = manifest.len() as u32;
     result.bytes_staged = manifest.iter().map(|e| e.size).sum();
 
-    // Phase 3: Wipe (only if eligible, all verified, not cancelled, not read-only)
+    // Phase 3: Wipe (only if eligible, all verified, nothing unreadable, not
+    // cancelled, not read-only). A card with a file that can't be read may be
+    // failing, so all of it stays.
     let all_verified = manifest.iter().all(|e| e.verified);
     if wipe_eligible
         && all_verified
+        && result.unreadable.is_empty()
+        && gps_saved.is_ok()
         && !cancel_flag.load(Ordering::Relaxed)
         && !source.read_only
     {
-        match wipe::wipe_source(source, cancel_flag, app, logger) {
-            Ok(()) => result.source_wiped = true,
+        match wipe::wipe_source(source, &manifest, cancel_flag, app, logger) {
+            Ok(0) => result.source_wiped = true,
+            Ok(n) => result.warnings.push(format!(
+                "{n} imported files couldn't be removed from the card. They were copied and checked first, so nothing is lost."
+            )),
             Err(e) => {
-                logger.warn(&format!("Wipe failed: {e}"));
-                result.warnings.push(format!("Wipe failed: {e}"));
+                logger.warn(&format!("Removing imported files failed: {e}"));
+                result
+                    .warnings
+                    .push(format!("Removing imported files from the card failed: {e}"));
             }
         }
+    } else if wipe_eligible && !result.unreadable.is_empty() {
+        logger.info("Nothing was removed from the card: some files couldn't be read");
     } else if wipe_eligible && source.read_only {
         logger.info("Skipping wipe: source is read-only");
     } else if !wipe_eligible {
@@ -431,13 +488,28 @@ fn process_source(
 
     // Phase 4+5: Distribute
     if !cancel_flag.load(Ordering::Relaxed) {
-        match distribute::distribute_files(&manifest, root_path, config, cancel_flag, app, logger) {
+        match distribute::distribute_files(
+            &manifest, root_path, config, false, cancel_flag, app, logger,
+        ) {
             Ok((dr, unknowns)) => {
                 result.videos_moved = dr.videos_moved;
                 result.photos_moved = dr.photos_moved;
                 result.dups_skipped = dr.dups_skipped;
+                result.avis_kept = dr.avis_kept;
                 result.earliest_date = dr.earliest_date;
                 result.latest_date = dr.latest_date;
+                result.warnings.extend(dr.warnings);
+
+                // Only for SD cards: a folder import may hold clips someone
+                // is keeping on purpose.
+                // Not after a failed read either: the card's last clip may be
+                // one that was skipped.
+                if wipe_eligible
+                    && result.unreadable.is_empty()
+                    && !cancel_flag.load(Ordering::Relaxed)
+                {
+                    trash_unfinished(&manifest, &dr.placed_videos, app, logger, &mut result);
+                }
 
                 if !unknowns.is_empty() {
                     result.unknown_files =
@@ -445,6 +517,7 @@ fn process_source(
                 }
             }
             Err(e) => {
+                logger.error(&format!("Distribute failed: {e}"));
                 result.error = Some(format!("Distribute failed: {e}"));
                 return result;
             }
@@ -463,6 +536,59 @@ fn process_source(
     }
 
     result
+}
+
+/// If the user asked for it, move the clip that was cut off when the card was
+/// taken out to the trash.
+fn trash_unfinished(
+    manifest: &[types::FileEntry],
+    placed: &[(String, PathBuf)],
+    app: &tauri::AppHandle,
+    logger: &mut ImportLogger,
+    result: &mut SourceResult,
+) {
+    use tauri::Manager;
+    let settings = app.state::<crate::app_settings::AppSettingsHandle>();
+    if !settings.read().trash_unfinished_clips {
+        return;
+    }
+    for path in unfinished::find(manifest, placed) {
+        match crate::flatpak::move_to_trash(&path) {
+            Ok(()) => {
+                result.unfinished_trashed += 1;
+                logger.info(&format!("Moved unfinished clip to the trash: {}", path.display()));
+            }
+            Err(e) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let msg = format!("The unfinished clip {name} couldn't be moved to the trash: {e}");
+                logger.warn(&msg);
+                result.warnings.push(msg);
+            }
+        }
+    }
+}
+
+/// Add the camera's GPS log, if it keeps one, to the archive.
+fn save_gps_logs(
+    source: &Path,
+    root_path: &Path,
+    app: &tauri::AppHandle,
+    logger: &mut ImportLogger,
+) -> Result<(), AppError> {
+    use tauri::Manager;
+    let Some(rows) = crate::gps::mai70_log::save_logs(source, root_path)? else {
+        return Ok(());
+    };
+    logger.info(&format!("Saved the camera's GPS log: {rows} new rows"));
+    if rows > 0 {
+        if let Ok(db) = crate::archive::require_db(&app.state::<crate::archive::ArchiveSlot>()) {
+            let conn = db
+                .lock()
+                .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+            crate::db::trip_gps::mark_mai70_stale(&conn)?;
+        }
+    }
+    Ok(())
 }
 
 /// Emit unknowns to frontend and block until decisions arrive via channel.
@@ -571,10 +697,14 @@ fn error_result(msg: String, log_path: Option<String>) -> ImportResult {
             files_staged: 0,
             bytes_staged: 0,
             source_wiped: false,
+            files_left: 0,
+            unreadable: vec![],
             read_only: false,
             videos_moved: 0,
             photos_moved: 0,
             dups_skipped: 0,
+            avis_kept: 0,
+            unfinished_trashed: 0,
             unknown_files: 0,
             no_files: false,
             earliest_date: None,
@@ -593,10 +723,14 @@ fn cancelled_result(source: &ImportSource) -> SourceResult {
         files_staged: 0,
         bytes_staged: 0,
         source_wiped: false,
+        files_left: 0,
+        unreadable: vec![],
         read_only: source.read_only,
         videos_moved: 0,
         photos_moved: 0,
         dups_skipped: 0,
+        avis_kept: 0,
+        unfinished_trashed: 0,
         unknown_files: 0,
         no_files: false,
         earliest_date: None,

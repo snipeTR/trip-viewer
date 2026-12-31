@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { oneFileWindow } from "../utils/oneFileWindow";
 
 export type TimelapseTier = "8x" | "16x" | "60x";
-export type TimelapseChannel = "F" | "I" | "R";
+export type TimelapseChannel = "F" | "I" | "R" | "ML" | "MR";
 export type TimelapseJobStatus = "pending" | "running" | "done" | "failed";
 export type TimelapseJobScope = "newOnly" | "failedOnly" | "rebuildAll";
 
@@ -28,10 +29,11 @@ export interface TimelapseJobRow {
   encoderUsed: string | null;
   createdAtMs: number;
   completedAtMs: number | null;
-  /** Number of source segments that were filled with black-frame
-   *  placeholders because the real sibling file was missing. Zero
-   *  for clean runs. Non-zero means the output is valid and in sync
-   *  but shows black on this channel for those segments. */
+  /** Number of segments where this channel had no footage (the camera
+   *  was off). Zero for full-coverage channels. The timelapse encodes
+   *  the real footage only (fast GPU path) and the player shows a black
+   *  overlay across these gaps. (Column name predates the
+   *  no-black-placeholder redesign.) */
   paddedCount: number;
   /** JSON-serialized `CurveSegment[]` produced at encode time. Null
    *  for legacy rows (pre-speed-curve column) and pending/failed
@@ -53,6 +55,8 @@ export interface TimelapseProgressEvent {
   total: number;
   done: number;
   failed: number;
+  /** How much of the running jobs is finished, counted in jobs. */
+  inProgress: number;
   currentTripId: string | null;
   currentTier: string | null;
   currentChannel: string | null;
@@ -101,8 +105,12 @@ export function clearFfmpegQuarantine(path: string): Promise<void> {
   return invoke<void>("clear_ffmpeg_quarantine", { path });
 }
 
-export function startTimelapse(args: StartTimelapseArgs): Promise<void> {
-  return invoke<void>("start_timelapse", { args });
+/** `gpuFellBack`: NVENC worked when ffmpeg was set up but not now, so
+ *  this run uses the much slower CPU encoder. */
+export function startTimelapse(
+  args: StartTimelapseArgs,
+): Promise<{ gpuFellBack: boolean }> {
+  return invoke("start_timelapse", { args });
 }
 
 export function cancelTimelapse(): Promise<void> {
@@ -113,6 +121,46 @@ export function listTimelapseJobs(): Promise<TimelapseJobRow[]> {
   return invoke<TimelapseJobRow[]>("list_timelapse_jobs");
 }
 
+/** Timelapse completeness of one trip. `expected` covers every speed for
+ *  every camera that recorded; `missing` is what isn't finished, whose
+ *  file is gone from disk, or (`outdated`) lacks some of the footage.
+ *  `unsupported` names cameras that timelapses can't show, like "Channel A". */
+export interface TripCoverage {
+  tripId: string;
+  expected: number;
+  missing: {
+    tier: TimelapseTier;
+    channel: TimelapseChannel;
+    outdated: boolean;
+  }[];
+  unsupported: string[];
+}
+
+export function tripTimelapseCoverage(
+  tripIds: string[],
+): Promise<TripCoverage[]> {
+  return invoke<TripCoverage[]>("trip_timelapse_coverage", { tripIds });
+}
+
+export interface PruneSummary {
+  trashed: number;
+  bytesReclaimed: number;
+  sample: string[];
+}
+
+/** Move every orphan timelapse file (DB-unreferenced) under
+ *  `<archive>/Timelapses/` to trash. */
+export function pruneOrphanTimelapseFiles(): Promise<PruneSummary> {
+  return invoke<PruneSummary>("prune_orphan_timelapse_files");
+}
+
+/** Read-only count of orphan timelapse files. Drives the
+ *  "needs attention" badge on the Prune button. */
+export function countOrphanTimelapseFiles(): Promise<number> {
+  return invoke<number>("count_orphan_timelapse_files");
+}
+
+
 /**
  * File-picker for the ffmpeg binary. Filters to .exe on Windows; Unix
  * systems allow any file since the binary has no extension. Returns
@@ -120,14 +168,16 @@ export function listTimelapseJobs(): Promise<TimelapseJobRow[]> {
  */
 export async function pickFfmpegBinary(): Promise<string | null> {
   const isWindows = navigator.userAgent.toLowerCase().includes("windows");
-  const selected = await open({
-    multiple: false,
-    directory: false,
-    title: "Locate your ffmpeg executable",
-    filters: isWindows
-      ? [{ name: "Executable", extensions: ["exe"] }]
-      : undefined,
-  });
+  const selected = await oneFileWindow(() =>
+    open({
+      multiple: false,
+      directory: false,
+      title: "Locate your ffmpeg executable",
+      filters: isWindows
+        ? [{ name: "Executable", extensions: ["exe"] }]
+        : undefined,
+    }),
+  );
   if (typeof selected === "string") return selected;
   return null;
 }
@@ -152,4 +202,21 @@ export function onTimelapseDone(
   cb: (e: TimelapseDoneEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<TimelapseDoneEvent>("timelapse:done", (e) => cb(e.payload));
+}
+
+/** Bracketed around the implicit pre-encode scan: fires `true` when the
+ *  scan starts, `false` when it ends. Lets the UI show "scanning…"
+ *  before `timelapse:start` arrives with the encode work total. */
+export function onTimelapseScanning(
+  cb: (active: boolean) => void,
+): Promise<UnlistenFn> {
+  return listen<boolean>("timelapse:scanning", (e) => cb(e.payload));
+}
+
+/** Fires `true` when encodes start waiting for free GPU memory, `false`
+ *  when they resume (or the run ends). */
+export function onTimelapseGpuWait(
+  cb: (waiting: boolean) => void,
+): Promise<UnlistenFn> {
+  return listen<boolean>("timelapse:gpu-wait", (e) => cb(e.payload));
 }

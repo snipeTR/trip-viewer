@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useStore } from "../../state/store";
 import { pickFolder } from "../../ipc/dialog";
-import { openArchive } from "../../ipc/archive";
+import { switchArchive } from "../../utils/switchArchive";
 import {
   startImport,
   onImportPhase,
@@ -71,9 +71,7 @@ export function ImportConfirmDialog() {
       const chosen = await pickFolder();
       if (!chosen) return; // User cancelled the picker
       try {
-        const info = await openArchive(chosen);
-        useStore.getState().setCurrentArchive(info);
-        rootPath = info.root;
+        rootPath = (await switchArchive(chosen)).root;
       } catch (e) {
         setImportError(e instanceof Error ? e.message : String(e));
         return;
@@ -119,6 +117,20 @@ export function ImportConfirmDialog() {
             </div>
           ))}
         </div>
+
+        <p className="mb-4 text-xs text-neutral-400">
+          Clips and photos are copied to your library, checked, and then deleted
+          from the card. Everything else on the card stays.
+        </p>
+
+        {sources.some((src) => src.detectedKind === "gm") && (
+          <p className="mb-4 rounded-md bg-neutral-800 px-3 py-2 text-xs text-neutral-300">
+            This camera records AVI files, which Trip Viewer can't play. It keeps
+            your AVI files unchanged and also makes an MP4 of each one, with the
+            same picture quality. Together they take up twice the space, but you
+            can remove the AVI files later in the Manage tab.
+          </p>
+        )}
 
         <div className="flex justify-end gap-2">
           <button

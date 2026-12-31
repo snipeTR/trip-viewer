@@ -46,6 +46,17 @@ pub fn load(conn: &Connection, trip_id: &str) -> Result<Option<Vec<GpsPoint>>, A
     Ok(Some(points))
 }
 
+/// New rows of a 70mai log were imported, so routes saved without them can be
+/// read again. This also replaces routes that v0.7.0 saved 4.5 s late. A
+/// refresh keeps the saved row if the originals are gone.
+pub fn mark_mai70_stale(conn: &Connection) -> Result<usize, AppError> {
+    Ok(conn.execute(
+        "UPDATE trip_gps SET parser_version = 0
+         WHERE trip_id IN (SELECT id FROM trips WHERE camera_kind = 'mai70')",
+        [],
+    )?)
+}
+
 #[allow(dead_code)] // reserved for an explicit invalidation path
 pub fn delete(conn: &Connection, trip_id: &str) -> Result<usize, AppError> {
     Ok(conn.execute(
@@ -71,6 +82,24 @@ pub fn has_current(
         )
         .optional()?;
     Ok(row.map(|pv| pv as i32 >= min_parser_version).unwrap_or(false))
+}
+
+/// Rotate a failed/incomplete backfill behind trips not attempted yet. Keep
+/// saved points and their parser version untouched; a new marker is stale,
+/// never a completed empty track. A concurrent successful save takes priority.
+pub fn note_backfill_attempt(
+    conn: &Connection,
+    trip_id: &str,
+    version: i32,
+) -> Result<(), AppError> {
+    conn.execute(
+        "INSERT INTO trip_gps (trip_id, points_json, point_count, parser_version, created_at_ms)
+         SELECT id, '[]', 0, 0, ?2 FROM trips WHERE id = ?1
+         ON CONFLICT(trip_id) DO UPDATE SET created_at_ms = excluded.created_at_ms
+         WHERE trip_gps.parser_version < ?3",
+        params![trip_id, chrono::Utc::now().timestamp_millis(), version],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -190,6 +219,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_log_only_makes_70mai_routes_stale() {
+        let db = open_in_memory().unwrap();
+        for id in ["empty", "full", "other"] {
+            insert_trip(&db, id);
+        }
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE trips SET camera_kind = 'mai70' WHERE id != 'other'", [])
+            .unwrap();
+        upsert(&conn, "empty", &[], 2).unwrap();
+        upsert(&conn, "full", &sample_points(), 2).unwrap();
+        upsert(&conn, "other", &[], 2).unwrap();
+        assert_eq!(mark_mai70_stale(&conn).unwrap(), 2);
+        assert!(!has_current(&conn, "empty", 2).unwrap());
+        assert!(!has_current(&conn, "full", 2).unwrap());
+        assert_eq!(load(&conn, "full").unwrap().unwrap().len(), 2);
+        assert!(has_current(&conn, "other", 2).unwrap());
+    }
+
+    #[test]
     fn delete_removes_row() {
         let db = open_in_memory().unwrap();
         insert_trip(&db, "trip-1");
@@ -216,4 +264,37 @@ mod tests {
             "trip_gps row should cascade-delete when its trip row is removed"
         );
     }
+    #[test]
+    fn backfill_attempt_retains_saved_data_and_does_not_replace_a_current_track() {
+        let db = open_in_memory().unwrap();
+        insert_trip(&db, "trip");
+        let conn = db.lock().unwrap();
+        upsert(&conn, "trip", &sample_points(), 0).unwrap();
+        conn.execute("UPDATE trip_gps SET created_at_ms = -1", [])
+            .unwrap();
+        note_backfill_attempt(&conn, "trip", 2).unwrap();
+        assert_eq!(
+            serde_json::to_value(load(&conn, "trip").unwrap()).unwrap(),
+            serde_json::to_value(Some(sample_points())).unwrap()
+        );
+        assert!(!has_current(&conn, "trip", 2).unwrap());
+        assert!(
+            conn.query_row("SELECT created_at_ms FROM trip_gps", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap()
+                > 0
+        );
+        upsert(&conn, "trip", &sample_points(), 2).unwrap();
+        conn.execute("UPDATE trip_gps SET created_at_ms = -1", [])
+            .unwrap();
+        note_backfill_attempt(&conn, "trip", 2).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT created_at_ms FROM trip_gps", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            -1
+        );
+        assert!(has_current(&conn, "trip", 2).unwrap());
+    }
+
 }

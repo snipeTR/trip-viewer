@@ -96,11 +96,21 @@ pub struct SourceResult {
     pub source_path: String,
     pub files_staged: u32,
     pub bytes_staged: u64,
+    /// Every imported file was deleted from the source.
     pub source_wiped: bool,
+    /// Files that aren't footage, left on an SD card.
+    pub files_left: u32,
+    /// Files that couldn't be read, with the reason. If there are any, nothing
+    /// is deleted from the card.
+    pub unreadable: Vec<String>,
     pub read_only: bool,
     pub videos_moved: u32,
     pub photos_moved: u32,
     pub dups_skipped: u32,
+    /// AVI recordings added to the `AVI originals` folder.
+    pub avis_kept: u32,
+    /// Unfinished clips moved to the trash. See `import/unfinished.rs`.
+    pub unfinished_trashed: u32,
     pub unknown_files: u32,
     pub no_files: bool,
     pub earliest_date: Option<String>,
@@ -130,6 +140,11 @@ pub(crate) struct DistributeResult {
     pub videos_moved: u32,
     pub photos_moved: u32,
     pub dups_skipped: u32,
+    pub avis_kept: u32,
+    /// Each video's path on the source, and where it is now.
+    pub placed_videos: Vec<(String, PathBuf)>,
     pub earliest_date: Option<String>,
     pub latest_date: Option<String>,
+    /// Shown in the import summary.
+    pub warnings: Vec<String>,
 }

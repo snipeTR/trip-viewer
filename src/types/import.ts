@@ -1,9 +1,13 @@
+import type { CameraKind } from "./model";
+
 export interface ImportSource {
   path: string;
   label: string;
   readOnly: boolean;
   fileCount: number;
   totalBytes: number;
+  /** Camera the card was recognized as, or null. */
+  detectedKind?: CameraKind | null;
 }
 
 export type ImportPhase =
@@ -59,10 +63,14 @@ export interface SourceResult {
   filesStaged: number;
   bytesStaged: number;
   sourceWiped: boolean;
+  filesLeft: number;
+  unreadable: string[];
   readOnly: boolean;
   videosMoved: number;
   photosMoved: number;
   dupsSkipped: number;
+  avisKept: number;
+  unfinishedTrashed: number;
   unknownFiles: number;
   noFiles: boolean;
   earliestDate: string | null;

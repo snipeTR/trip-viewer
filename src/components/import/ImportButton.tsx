@@ -1,7 +1,7 @@
 import { useStore } from "../../state/store";
 import { discoverSources, startFolderImport } from "../../ipc/importer";
 import { pickFolder } from "../../ipc/dialog";
-import { openArchive } from "../../ipc/archive";
+import { switchArchive } from "../../utils/switchArchive";
 
 export function ImportButton() {
   const importStatus = useStore((s) => s.importStatus);
@@ -9,8 +9,8 @@ export function ImportButton() {
   const setImportSources = useStore((s) => s.setImportSources);
   const setImportError = useStore((s) => s.setImportError);
   const setImportRootPath = useStore((s) => s.setImportRootPath);
+  const resetImport = useStore((s) => s.resetImport);
   const currentArchive = useStore((s) => s.currentArchive);
-  const setCurrentArchive = useStore((s) => s.setCurrentArchive);
 
   const busy = importStatus !== "idle" && importStatus !== "complete" && importStatus !== "error";
 
@@ -22,9 +22,7 @@ export function ImportButton() {
     const chosen = await pickFolder(prompt);
     if (!chosen) return null;
     try {
-      const info = await openArchive(chosen);
-      setCurrentArchive(info);
-      return info.root;
+      return (await switchArchive(chosen)).root;
     } catch (e) {
       setImportError(e instanceof Error ? e.message : String(e));
       return null;
@@ -38,6 +36,8 @@ export function ImportButton() {
     // user with a folder picker on Start Import.
     const rootPath = await ensureArchiveRoot("Select your dashcam archive folder");
     if (!rootPath) return; // user cancelled — stay idle, no error
+    // Clear the last attempt's error and leftovers so they don't linger.
+    resetImport();
     setImportRootPath(rootPath);
 
     setImportStatus("discovering");
@@ -61,6 +61,7 @@ export function ImportButton() {
     const rootPath = await ensureArchiveRoot("Select your dashcam archive folder");
     if (!rootPath) return;
 
+    resetImport();
     setImportRootPath(rootPath);
     // Folder import has no confirm step — the user already picked the
     // single source folder, there's nothing to deselect. Go straight

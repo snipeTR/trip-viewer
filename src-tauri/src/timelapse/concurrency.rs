@@ -35,7 +35,7 @@ pub const MAX_CONCURRENCY: usize = 4;
 /// wins; on a 16 GB box with the same GPU, the RAM cap drops it to `1`.
 pub fn detect_recommended_concurrency(encoder: Encoder) -> usize {
     let raw = match encoder {
-        Encoder::HevcNvenc => detect_nvenc_concurrency(),
+        Encoder::HevcNvenc { .. } => detect_nvenc_concurrency(),
         Encoder::LibX265 => detect_libx265_concurrency(),
         // TODO when VideoToolbox/AMF/QSV land — each has its own
         // session/queue characteristics worth modeling here.
@@ -190,7 +190,7 @@ fn total_ram_bytes() -> Option<u64> {
     let content = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return Some(kb * 1024);
         }
     }

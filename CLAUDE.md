@@ -14,6 +14,13 @@ npm run tauri build
 # Type-check TypeScript
 npx tsc --noEmit
 
+# Frontend tests (vitest; tests are colocated as *.test.ts)
+npm test
+npx vitest run src/utils/speedCurve.test.ts   # single file
+
+# Cut a release (see RELEASING.md)
+npm run release
+
 # Rust tests (35+ unit tests, mostly in src-tauri/src/import/ and src-tauri/src/scan/)
 cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -24,24 +31,55 @@ cargo test --manifest-path src-tauri/Cargo.toml test_copy_and_hash_matches_hash_
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -W clippy::all
 ```
 
+`.github/workflows/ci.yml` runs these checks on Windows and Linux for every push to `main` and every PR, with clippy warnings as errors. macOS isn't in CI. `npm run release` runs `scripts/mac-test.sh` on the maintainer's own Mac. Maintainers should also run it before merging a PR, if `git config tripviewer.mac` is set or this is a Mac. Contributors don't need a Mac: skip it and say macOS wasn't tested.
+
+## Testing with real footage
+
+The maintainer's machine has a private set of real footage. Before asking the maintainer to test something by hand, test it yourself with `scripts/test-data.sh` (Linux only; contributors won't have the footage). It builds fake SD cards and archives, and runs the app on them in a sandbox that hides real archives and settings:
+
+```bash
+bash scripts/test-data.sh help                                  # all options
+bash scripts/test-data.sh list                                  # what footage there is
+bash scripts/test-data.sh card wolf short-merge photos          # a card to import
+bash scripts/test-data.sh archive fresh                         # an empty archive
+bash scripts/test-data.sh app fresh --card wolf                 # "Import from SD" finds the card
+bash scripts/test-data.sh archive done event-day --processed    # scans and timelapses finished
+bash scripts/test-data.sh clean wolf                            # remove what you built
+```
+
+Start with `short-merge`; use `long-drive` (4 hours) only for long jobs. The `README.md` next to the footage says what each set covers. Never test on the real archive or the master footage, and never commit, publish or upload any of it. Still ask the maintainer to check a real camera's behavior after an import, and how smooth playback looks.
+
 ## Architecture
 
-Trip Viewer is a **Tauri v2** desktop app: Rust backend (`src-tauri/src/`) communicates with a React/TypeScript frontend (`src/`) via Tauri commands and events. Targets Windows (NSIS installer) and Linux (AppImage; Flatpak planned). Windows is the primary development platform; the Linux port relies on WebKitGTK 4.1 and GStreamer for video rendering.
+Trip Viewer is a **Tauri v2** desktop app: Rust backend (`src-tauri/src/`) communicates with a React/TypeScript frontend (`src/`) via Tauri commands and events. Targets Windows (NSIS installer) and Linux (Flatpak and AppImage). Windows is the primary development platform; the Linux port relies on WebKitGTK 4.1 and GStreamer for video rendering.
 
 ### Rust backend module map
 
 - **`scan/`** — folder scanner. Parses Wolf Box filenames (`YYYY_MM_DD_HHMMSS_EE_C.MP4`), fuzzy-matches triplets within a 3-second window, merges segments into trips with a 120s gap threshold. Uses `rayon` for parallel metadata probing.
-- **`gps/`** — custom binary parser for the **ShenShu MetaData format** used by Wolf Box firmware. This was reverse-engineered — no upstream spec exists. Decodes NMEA DDMM.MMMM coordinates from the `gpmd` track.
-- **`metadata/`** — MP4 probe using the `mp4` crate (pure Rust, **no ffprobe dependency** — this is a locked decision, see DESIGN.md).
-- **`import/`** — SD card import pipeline (10 submodules). **Safety-critical**: files are SHA-256 hashed during copy, re-hashed on the destination, and the source is only wiped after every file is verified. See "Import pipeline invariants" below.
-- **`timelapse/`** — background ffmpeg-driven pre-render pipeline that produces 8x / 16x / 60x fast-playback MP4s per (trip, tier, channel). ffmpeg is an opt-in user dependency (configured via the `settings` table, not bundled). NVENC + NVDEC path is used when available; see `ffmpeg.rs::Encoder::needs_cuda_hwaccel`. **Event-detection thresholds for the variable-speed 16x/60x tiers live in `events.rs` — see that module's top-of-file doc comment for how to verify the slowdown behavior after a run and how to tune thresholds.**
+- **`gps/`** — custom binary parser for the **ShenShu MetaData format** used by Wolf Box firmware. This was reverse-engineered — no upstream spec exists. Decodes NMEA DDMM.MMMM coordinates from the `gpmd` track. Other brands have their own decoders here. Read clips through `extract_for_kind` / `extract_clips`, which use the per-clip cache in `cache.rs` (`<archive>/.tripviewer/gps_cache.db`, safe to delete); bump `CACHE_VERSION` or `GPS_PARSER_VERSION` when a decoder's output changes. `trip_gps` in the main database is not a cache: it can be the only copy once originals are deleted.
+- **`metadata/`** — MP4 probe using the `mp4` crate (pure Rust, **no ffprobe dependency** — this is a locked decision, see DESIGN.md). Scans reuse results from `cache.rs` (`<archive>/.tripviewer/metadata_cache.db`, safe to delete); bump its `PROBE_VERSION` when the probe's output changes.
+- **`import/`** — SD card import pipeline (11 submodules). **Safety-critical**: files are SHA-256 hashed during copy, re-hashed on the destination, and the source is only wiped after every file is verified. See "Import pipeline invariants" below.
+- **`timelapse/`** — background ffmpeg-driven pre-render pipeline that produces 8x / 16x / 60x fast-playback MP4s per (trip, tier, channel). ffmpeg is an opt-in user dependency (configured via the `settings` table, not bundled). NVENC + NVDEC path is used when available; see `ffmpeg.rs::apply_input_flags`. **Event-detection thresholds for the variable-speed 16x/60x tiers live in `events.rs` — see that module's top-of-file doc comment for how to verify the slowdown behavior after a run and how to tune thresholds.**
+- **`db/`** — per-archive SQLite (`rusqlite` + `rusqlite_migration`; SQL in `db/migrations/NNNN_*.sql`, add new numbered files). The DB lives at `<archive_root>/.tripviewer/tripviewer.db` so metadata travels with the drive. **Path columns are stored relative to the archive root**; always convert via `crate::paths`, never store absolute paths.
+- **`archive.rs`** — `ArchiveSlot` holds the currently-open archive's `DbHandle` (or `None` = empty state). Switching archives swaps the slot; in-flight workers keep their old `Arc` handle and finish against the old DB. `migration_v2.rs` moves the legacy `app_data_dir` DB into the archive; `startup.rs` runs heavy startup work (GPS backfill, stale-job recovery) on a background thread behind a frontend splash (`startup:*` events).
+- **`scans/`** — post-import video analysis. Each `Scan` (audio RMS, stationary GPS, place matching, coverage…) emits descriptive tags persisted via `tags/` and shown in timeline bands and the Manage tab. Distinct from `scan/` (folder scanner).
+- **`trips/`** — manual trip merge (`merge.rs`). Merges are recorded in `manual_trip_merges` so they survive a rescan; it hard-blocks merges that would lose archive-only data. Also see `places/` and `tags/`.
+- **`video_server.rs`** — localhost HTTP Range server used for `<video>` on Linux/macOS (WebKitGTK/WKWebView can't play `asset://`). Windows uses Tauri's asset protocol.
+- **`video_display.rs`** — Linux video display settings. Turns saved choices into WebKit environment variables at the top of `main` (via `linux_media_env.rs`), so changes need a restart. A variable the user set always wins, and an unconfirmed change reverts on the next start. Don't tell users to set the WebKit variables themselves; extend this instead.
+- **`repair.rs`** — makes a Wolf Box clip playable that was cut off by pulled power or card, by writing the missing MP4 index. The unfinished file format is described at the top. After changing it, run the ignored tests (`cargo test --manifest-path src-tauri/Cargo.toml repair:: -- --include-ignored`), which compare against real clips.
+- **`avi.rs`** — makes an MP4 of a GM Surround Vision Recorder's AVI (H.264) without re-encoding or ffmpeg, compares every frame, and stores the AVI's SHA-256 in the MP4. After changing it, run the ignored test on the real clips (`AVI_CLIPS` and `AVI_OUT`, see the test).
+- **`avi_originals.rs`** — lists and removes the kept AVIs. An AVI belongs to a video only if its SHA-256 matches the one in the MP4, never by name alone. `deletion::trash_files` trashes a video's AVI first, so deletes need no second step.
+- **`window_size.rs`** — saves and restores the window's size on Linux. The window-state plugin does it elsewhere; on Wayland its size includes the title bar and shadow, so the window grew at every launch.
+- **`speed_unit.rs`** — km/h or mph. "Automatic" follows the region in the system's locale, not its language, and stays with mph when there is no region.
+- **`flatpak.rs`** — what differs inside a Flatpak (built by `flatpak/build.sh`): no self-update, ffmpeg from the runtime, trash through the desktop. Always delete with `flatpak::move_to_trash`, never `trash::delete`.
 - **`error.rs`** — `AppError` enum with `thiserror`; implements `Serialize` for automatic JSON conversion to the frontend.
 
 ### Frontend structure
 
-- **`App.tsx`** — sidebar (trip list, SD + folder import buttons, storage summary, version footer) plus a top tab bar (`MainNavTabs`) that switches between Player, Scan, Review, Timelapse, optional Issues, and Places. The Issues tab only renders when there are scan errors; Places lives at the right of the bar.
+- **`App.tsx`** — sidebar (trip list, SD + folder import buttons, storage summary, version footer) plus a top tab bar (`MainNavTabs`) that switches between Player, Scan, Manage, Timelapse, optional Issues, Places, and Settings. The Issues tab only renders when there are scan errors; Places and Settings live at the right of the bar.
 - **`components/video/`** — `VideoGrid`, `ChannelPanel`, `PlayerShell`. The grid renders one `<video>` per channel reported by the active segment (1 to 4). Channels are **always rendered in stable DOM order** for the dashcam's kind set; swap behavior uses CSS grid placement only. Moving them in the tree would cause React to unmount/remount the `<video>` elements and pause playback.
 - **`components/import/`** — confirm dialog, progress UI, unknown files dialog, summary. Progress events stream from Rust via `window.emit()`, frontend listens with `@tauri-apps/api/event`. There are two import flows: SD-card (destructive, wipes source) and folder (non-destructive).
+- **`components/manage/`** — Manage tab, player tag bar, and `ConfirmDeleteDialog`, the one confirmation every trip or clip delete goes through (rules in `utils/deletePlan.ts`). Backend counterpart: `deletion.rs`. A file that can't be trashed must keep its database row.
 - **`components/timelapse/`** — Timelapse Library view, ffmpeg config modal, per-trip rebuild, scope picker (new & unfinished / retry failed / rebuild all).
 - **`engine/useSyncEngine.ts`** — video sync engine. Uses `requestVideoFrameCallback` against a stable master ref (front when present, otherwise the first channel); other channels are slaved to it. Master ref is the timing master regardless of which channel is visually primary.
 - **`state/store.ts`** — Zustand store with `LibrarySlice`, `PlaybackSlice`, `ImportSlice`, plus timelapse state. `primaryChannel` controls layout but not sync.
@@ -53,27 +91,32 @@ See DESIGN.md for full context. Key ones:
 - **HTML5 `<video>` for playback** (not libmpv). `tauri-plugin-libmpv` is broken for multi-instance on Windows.
 - **Pure Rust `mp4` crate** (not ffprobe). Bundling ffprobe adds 80 MB and triggers Defender heuristics.
 - **HEVC Extension tax accepted** — app uses a `<HevcSupportGate>` startup check with Store deep-link on Windows, and an apt-install hint on Linux when GStreamer's libav plugin is missing.
-- **NSIS on Windows, AppImage on Linux (Flatpak planned).** MSI rejected (~130 MB vs 3 MB NSIS). `.deb` skipped — AppImage bundles its own GStreamer plugins for codec-complete direct downloads. A future Flatpak would reach Debian/Ubuntu/Fedora/Arch with bundled codecs via `org.freedesktop.Platform.ffmpeg-full`, but no Flathub manifest exists yet.
+- **NSIS on Windows, Flatpak and AppImage on Linux.** MSI rejected (~130 MB vs 3 MB NSIS). `.deb` skipped — AppImage bundles its own GStreamer plugins for codec-complete direct downloads. The Flatpak plays more smoothly because the GNOME runtime has a current WebKitGTK. It ships from GitHub releases, not Flathub.
 - **No fullscreen API on single-click** — use double-click (conflict with play/pause expectation).
 
 ## Import pipeline invariants
 
 The SD card import pipeline in `src-tauri/src/import/` has strict safety guarantees. Do not break these:
 
-1. **Verify-before-wipe**: `wipe_source()` only runs if `manifest.iter().all(|e| e.verified)` is true, not cancelled, and not read-only.
-2. **Cancel safety**: cancel flag is checked between every file operation. Cancel during staging → source NOT wiped.
-3. **Lock file with PID recovery**: `<root>/.staging/.lock` contains the PID. On startup, if the PID is dead (verified via Windows `OpenProcess`), the stale lock is reclaimed.
-4. **Hash-while-copy**: single-pass SHA-256 via explicit loop (no `TeeReader` in Rust std). Destination is re-hashed independently to detect storage corruption.
-5. **Sequential phases**: pre-flight → stage → wipe → distribute → unknowns → cleanup. Each source is processed fully before the next.
-6. **PreAllocFiles are skipped during staging** (not just deleted after) — they'd inflate progress counters and waste copy time.
-7. **Import root adjustment**: if the user-supplied `root_path` ends in `/Videos`, the parent is used as the import root. Videos/ and Photos/ are siblings at the root.
+1. **Delete only what was imported**: the wipe deletes exactly the verified files in the manifest, never folders, camera settings, `.PreAllocFile_*` placeholders or anything else. SD imports only stage recordings and photos (`discovery::is_footage`); folder imports stage everything and never delete.
+2. **Verify-before-wipe**: `wipe_source()` only runs if `manifest.iter().all(|e| e.verified)` is true, no file was unreadable, not cancelled, and not read-only. A file that can't be read is skipped and listed in the summary; then nothing at all is deleted from the card. A write error, or a source that is gone, stops the import.
+3. **Cancel safety**: cancel flag is checked between every file operation. Cancel during staging → source NOT wiped.
+4. **Lock file with PID recovery**: `<root>/.staging/.lock` contains the PID. On startup, if the PID is dead (verified via Windows `OpenProcess`), the stale lock is reclaimed.
+5. **Hash-while-copy**: single-pass SHA-256 via explicit loop (no `TeeReader` in Rust std). Destination is re-hashed independently to detect storage corruption. A copy is named `*.tvpartial` until then, so recovery never takes half a file for a clip.
+6. **Sequential phases**: pre-flight → stage → wipe → distribute → unknowns → cleanup. Each source is processed fully before the next.
+7. **PreAllocFiles are skipped and stay on the card** — a Wolf Box recreates about 300 of them if they're deleted.
+8. **Import root adjustment**: if the user-supplied `root_path` ends in `/Videos`, the parent is used as the import root. Videos/ and Photos/ are siblings at the root.
+9. **Unfinished last clip**: `import/unfinished.rs` can move the clip a Wolf Box was writing when its card was pulled to the trash. It is off by default, runs only on SD imports after files are in the library, and keeps everything if any check fails. Don't loosen the size limit: a real 253 MB unfinished clip held 64 seconds of recoverable video.
+10. **AVI recordings**: a known camera's AVI goes unchanged to `AVI originals/`, and `Videos/` gets an MP4 made from it (`distribute::place_avi`). The AVI is kept if the MP4 can't be made. An MP4 that names the AVI's hash means an earlier import made it, so an AVI the user removed isn't brought back, except when recovering an interrupted import.
 
 ## Video layout rules
 
-1. Every channel reported by the active segment gets a `<ChannelPanel>` and stays mounted — hidden via CSS grid placement, not conditional rendering. Channel count is dashcam-dependent (1 for Miltona, 2 for Thinkware, 3 for Wolf Box, up to 4 for Generic).
+1. Every channel reported by the active segment gets a `<ChannelPanel>` and stays mounted — hidden via CSS grid placement, not conditional rendering. Channel count is dashcam-dependent (1 for Miltona, 2 for Thinkware, 3 for Wolf Box, 3 for 70mai, up to 4 for Generic).
 2. Refs are **stable per channel kind**, never swapped. The sync engine depends on this.
 3. Audio follows `isMaster` prop (which tracks `primaryChannel`); sync timing is always driven by the master ref (front when the dashcam has one, otherwise the first channel).
 4. On trip/segment change, `primaryChannel` resets to `null` in the store action; `VideoGrid` then sets it to the new segment's master channel.
+5. GM's four surround cameras start in their own layout (`surroundLayout.ts`): front above rear, with the mirrors turned beside them. Clicking one switches to the normal layout. Only the placement and CSS change, so the `<video>` elements stay mounted.
+6. `ChannelPanel` sets a video's `src` itself, not through JSX, so it can first copy the old picture to a canvas. That canvas covers the `<video>` until the new clip has a picture; without it, every clip change is black for about a second on Linux. A picture is never held when the trip changes.
 
 ## Event system (Rust → frontend)
 
@@ -81,6 +124,7 @@ The import pipeline emits 5 event types via `app.emit()`. Progress events are **
 
 ## Related documents
 
+- **TIMELAPSE_ALIGNMENT_REDESIGN.md** — implemented design: per-channel timelapse alignment is playback metadata, not baked black filler; read before touching timelapse concat or player timing
 - **DESIGN.md** — architecture decisions, ruled-out options, tech stack, future roadmap
 - **RELEASING.md** — how to cut a release, version bumping, GitHub Actions workflow, SignPath code signing roadmap
 - **LINUX_DEV_SETUP.md** — Linux dev environment setup (distrobox recipe for atomic distros like Bazzite/Silverblue, plus direct-install steps for Fedora/Ubuntu/Arch)

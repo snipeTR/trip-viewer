@@ -3,15 +3,16 @@
 //! cancel flag, progress events batched at ~4 Hz.
 //!
 //! Walks the work list of (trip_id, tier, channel) triples that need
-//! encoding, invokes ffmpeg once per triple, and updates the
-//! `timelapse_jobs` row as each completes.
+//! encoding, invokes ffmpeg for each, and updates the `timelapse_jobs`
+//! row as each completes. 8x and 16x of a channel share one decode when
+//! encoding on a GPU (see `group_shared_decodes`).
 //!
 //! Stage 1 only iterates over (trip × {8x} × {F}); Stage 2 widens to
 //! all channels and Stage 3 adds the variable-speed 16x and 60x tiers.
 //! The worker signature doesn't change between stages.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +27,8 @@ use crate::gps;
 use crate::model::GpsPoint;
 use crate::scan::naming::CameraKind;
 use crate::timelapse::events;
-use crate::timelapse::ffmpeg::{self, EncodeArgs, Encoder};
+use crate::timelapse::ffmpeg::{self, EncodeArgs, Encoder, OnProgress};
+use crate::timelapse::gpu_gate::GpuGate;
 use crate::timelapse::types::{Channel, EventWindow, FfmpegCapabilities, JobScope, Tier};
 use crate::timelapse::CancelFlag;
 
@@ -59,6 +61,9 @@ pub struct TimelapseProgressEvent {
     pub total: u64,
     pub done: u64,
     pub failed: u64,
+    /// How much of the running jobs is finished, counted in jobs: two jobs
+    /// that are half done make 1.
+    pub in_progress: f64,
     pub current_trip_id: Option<String>,
     pub current_tier: Option<String>,
     pub current_channel: Option<String>,
@@ -165,20 +170,19 @@ fn run_inner(
         None
     };
 
-    // Cross-worker progress state. `last_emit` gates the 250 ms
-    // throttle that keeps IPC traffic down when many workers report
-    // simultaneously; counters are summed at the end for the closing
-    // emit.
-    let done = AtomicU64::new(0);
-    let failed = AtomicU64::new(0);
-    let last_emit = Mutex::new(Instant::now());
-    const EMIT_INTERVAL: Duration = Duration::from_millis(250);
+    let pool_size = concurrency.max(1);
+    let progress = RunProgress::new(app, total, pool_size);
 
     // Group the flat work list into per-trip slices. The list is
     // already trip-grouped (build_work_list's outer loop is trips),
     // so we walk it once and slice on trip_id boundaries.
     let chunks = group_work_by_trip(&work);
-    let pool_size = concurrency.max(1);
+
+    // Shared by all workers: lets the UI show the batch as paused rather
+    // than stalled while encodes wait for GPU memory.
+    let gpu_gate = GpuGate::new(|waiting| {
+        let _ = app.emit("timelapse:gpu-wait", waiting);
+    });
 
     for chunk in &chunks {
         if cancel.load(Ordering::Relaxed) {
@@ -196,17 +200,8 @@ fn run_inner(
                 let msg = format!("trip lookup failed: {e}");
                 for item in *chunk {
                     let _ = record_failed(db, item, &msg);
-                    failed.fetch_add(1, Ordering::Relaxed);
                 }
-                emit_progress_throttled(
-                    app,
-                    total,
-                    &done,
-                    &failed,
-                    &last_emit,
-                    EMIT_INTERVAL,
-                    None,
-                );
+                progress.skip_failed(chunk.len());
                 continue;
             }
         };
@@ -214,17 +209,8 @@ fn run_inner(
         if ctx.front_sources.is_empty() {
             for item in *chunk {
                 let _ = record_failed(db, item, "no segments found for trip");
-                failed.fetch_add(1, Ordering::Relaxed);
             }
-            emit_progress_throttled(
-                app,
-                total,
-                &done,
-                &failed,
-                &last_emit,
-                EMIT_INTERVAL,
-                None,
-            );
+            progress.skip_failed(chunk.len());
             continue;
         }
 
@@ -235,57 +221,37 @@ fn run_inner(
         // `ctx` borrow stays live for every reader.
         let next_index = AtomicUsize::new(0);
         let ctx_ref: &TripEncodeContext = &ctx;
+        let jobs = group_shared_decodes(chunk, encoder.uses_gpu());
         thread::scope(|s| {
-            for _ in 0..pool_size {
-                s.spawn(|| {
+            for worker in 0..pool_size {
+                let (progress, jobs) = (&progress, &jobs);
+                let (next_index, gpu_gate, output_root) = (&next_index, &gpu_gate, &output_root);
+                s.spawn(move || {
                     loop {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
                         let i = next_index.fetch_add(1, Ordering::Relaxed);
-                        if i >= chunk.len() {
+                        let Some(job) = jobs.get(i) else {
                             break;
-                        }
-                        let item = &chunk[i];
+                        };
 
-                        // Top-of-loop emit so failure paths (which return
-                        // ProcessOutcome::Failed without doing IO) still
-                        // surface a "now working on…" event rather than
-                        // hiding behind a stale current_*.
-                        emit_progress_throttled(
-                            app,
-                            total,
-                            &done,
-                            &failed,
-                            &last_emit,
-                            EMIT_INTERVAL,
-                            Some(item),
-                        );
+                        progress.start_job(job[0]);
 
-                        match process_item(
+                        let outcomes = process_job(
                             db,
                             cancel,
-                            item,
+                            job,
                             ctx_ref,
                             encoder,
                             ffmpeg_path,
                             caps,
-                            &output_root,
+                            output_root,
                             cpu_pool_threads,
-                        ) {
-                            ProcessOutcome::Done => {
-                                done.fetch_add(1, Ordering::Relaxed);
-                            }
-                            ProcessOutcome::Failed => {
-                                failed.fetch_add(1, Ordering::Relaxed);
-                            }
-                            ProcessOutcome::Cancelled => {
-                                // Cancel flag is already set by the
-                                // user; the chunk-loop's top-level
-                                // check fires on the next iteration.
-                                break;
-                            }
-                        }
+                            gpu_gate,
+                            &|jobs| progress.update_job(worker, jobs),
+                        );
+                        progress.finish_job(worker, &outcomes);
                     }
                 });
             }
@@ -298,23 +264,7 @@ fn run_inner(
     let tmp_root = output_root.join(".tmp");
     let _ = std::fs::remove_dir(&tmp_root);
 
-    let final_done = done.load(Ordering::Relaxed);
-    let final_failed = failed.load(Ordering::Relaxed);
-
-    // Final progress emit with closing tallies. The throttle gate
-    // would otherwise swallow this — there's no next iteration to
-    // unblock it.
-    let _ = app.emit(
-        "timelapse:progress",
-        TimelapseProgressEvent {
-            total,
-            done: final_done,
-            failed: final_failed,
-            current_trip_id: None,
-            current_tier: None,
-            current_channel: None,
-        },
-    );
+    let (final_done, final_failed) = progress.finish();
 
     let cancelled = cancel.load(Ordering::Relaxed);
     let _ = app.emit(
@@ -349,43 +299,130 @@ fn group_work_by_trip(work: &[WorkItem]) -> Vec<&[WorkItem]> {
     chunks
 }
 
-/// Emit a `timelapse:progress` event if the throttle interval has
-/// elapsed since the previous emit. Counters are read with
-/// `Relaxed`: the IPC payload is for human-paced UI, so a frame-
-/// level race between done/failed updates and the emit produces
-/// numbers stale by at most one increment, which the next emit
-/// corrects.
-fn emit_progress_throttled(
-    app: &AppHandle,
-    total: u64,
-    done: &AtomicU64,
-    failed: &AtomicU64,
-    last_emit: &Mutex<Instant>,
-    interval: Duration,
-    item: Option<&WorkItem>,
-) {
-    {
-        let mut guard = match last_emit.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if guard.elapsed() < interval {
-            return;
+/// Split one trip's work into jobs that each run on their own. 8x and 16x of
+/// the same channel become one job, since both need every frame decoded and
+/// can share that. 60x stays separate: it mostly decodes only keyframes.
+///
+/// Not worth it on the CPU, where encoding is what takes the time.
+fn group_shared_decodes(chunk: &[WorkItem], on_gpu: bool) -> Vec<Vec<&WorkItem>> {
+    let shares = |i: &WorkItem| on_gpu && matches!(i.tier, Tier::Tier8x | Tier::Tier16x);
+    let mut jobs: Vec<Vec<&WorkItem>> = Vec::new();
+    for item in chunk {
+        let partner = jobs
+            .iter_mut()
+            .find(|job| shares(item) && shares(job[0]) && job[0].channel == item.channel);
+        match partner {
+            Some(job) => job.push(item),
+            None => jobs.push(vec![item]),
         }
-        *guard = Instant::now();
+    }
+    jobs
+}
+
+/// Counts what a run has finished and tells the frontend, shared by all
+/// workers.
+struct RunProgress<'a> {
+    app: &'a AppHandle,
+    total: u64,
+    state: Mutex<ProgressState>,
+}
+
+struct ProgressState {
+    done: u64,
+    failed: u64,
+    /// How much of its current job each worker has finished. A job that
+    /// makes two timelapses goes up to 2.
+    in_progress: Vec<f64>,
+    /// The job that started last: trip, tier and channel.
+    current: Option<(String, Tier, Channel)>,
+    last_emit: Instant,
+}
+
+impl<'a> RunProgress<'a> {
+    /// Keeps many workers from flooding the frontend.
+    const EMIT_INTERVAL: Duration = Duration::from_millis(250);
+
+    fn new(app: &'a AppHandle, total: u64, workers: usize) -> Self {
+        let state = Mutex::new(ProgressState {
+            done: 0,
+            failed: 0,
+            in_progress: vec![0.0; workers],
+            current: None,
+            last_emit: Instant::now(),
+        });
+        Self { app, total, state }
     }
 
-    let _ = app.emit(
-        "timelapse:progress",
-        TimelapseProgressEvent {
-            total,
-            done: done.load(Ordering::Relaxed),
-            failed: failed.load(Ordering::Relaxed),
-            current_trip_id: item.map(|i| i.trip_id.clone()),
-            current_tier: item.map(|i| i.tier.as_str().to_string()),
-            current_channel: item.map(|i| i.channel.as_str().to_string()),
-        },
-    );
+    /// Count jobs that failed before any worker got them.
+    fn skip_failed(&self, jobs: usize) {
+        self.change(|s| {
+            s.failed += jobs as u64;
+            s.current = None;
+        });
+    }
+
+    fn start_job(&self, item: &WorkItem) {
+        self.change(|s| s.current = Some((item.trip_id.clone(), item.tier, item.channel)));
+    }
+
+    fn update_job(&self, worker: usize, finished: f64) {
+        self.change(|s| s.in_progress[worker] = finished);
+    }
+
+    fn finish_job(&self, worker: usize, outcomes: &[ProcessOutcome]) {
+        self.change(|s| s.finish_job(worker, outcomes));
+    }
+
+    /// Send the final numbers, whenever the last ones went out.
+    fn finish(&self) -> (u64, u64) {
+        let mut s = self.lock();
+        s.current = None;
+        self.emit(&s);
+        (s.done, s.failed)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut ProgressState)) {
+        let mut s = self.lock();
+        change(&mut s);
+        if s.last_emit.elapsed() >= Self::EMIT_INTERVAL {
+            s.last_emit = Instant::now();
+            self.emit(&s);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProgressState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, s: &ProgressState) {
+        let current = s.current.as_ref();
+        let _ = self.app.emit(
+            "timelapse:progress",
+            TimelapseProgressEvent {
+                total: self.total,
+                done: s.done,
+                failed: s.failed,
+                in_progress: s.in_progress.iter().sum(),
+                current_trip_id: current.map(|c| c.0.clone()),
+                current_tier: current.map(|c| c.1.as_str().to_string()),
+                current_channel: current.map(|c| c.2.as_str().to_string()),
+            },
+        );
+    }
+}
+
+impl ProgressState {
+    fn finish_job(&mut self, worker: usize, outcomes: &[ProcessOutcome]) {
+        self.in_progress[worker] = 0.0;
+        for outcome in outcomes {
+            match outcome {
+                ProcessOutcome::Done => self.done += 1,
+                ProcessOutcome::Failed => self.failed += 1,
+                // The cancel flag is already set, so the worker stops.
+                ProcessOutcome::Cancelled => {}
+            }
+        }
+    }
 }
 
 enum ProcessOutcome {
@@ -394,32 +431,121 @@ enum ProcessOutcome {
     Cancelled,
 }
 
-/// Run one (trip, tier, channel) encode end-to-end. The caller owns
-/// the progress counters and increments them based on the returned
-/// outcome. All DB/file side effects are confined to this function;
-/// caller-side state lives in the `process_item`-free scope.
+/// Run one job end-to-end: a single (trip, tier, channel) encode, or
+/// several of one channel that share a decode. Returns an outcome per item;
+/// the caller owns the progress counters. `progress` gets how many of the
+/// items are finished so far, including part of the running one.
 #[allow(clippy::too_many_arguments)]
-fn process_item(
+fn process_job(
     db: &DbHandle,
     cancel: &CancelFlag,
-    item: &WorkItem,
+    items: &[&WorkItem],
     ctx: &TripEncodeContext,
     encoder: Encoder,
     ffmpeg_path: &str,
     caps: &FfmpegCapabilities,
     output_root: &Path,
     cpu_pool_threads: Option<usize>,
-) -> ProcessOutcome {
-    if let Err(e) = mark_running(db, item) {
-        eprintln!("[timelapse] mark_running failed: {e}");
-        return ProcessOutcome::Failed;
+    gpu_gate: &GpuGate<'_>,
+    progress: &OnProgress<'_>,
+) -> Vec<ProcessOutcome> {
+    let mut outcomes = Vec::with_capacity(items.len());
+    let mut prepared = Vec::with_capacity(items.len());
+    for item in items {
+        match prepare_item(db, item, ctx, output_root) {
+            Ok(p) => prepared.push((*item, p)),
+            Err(outcome) => outcomes.push(outcome),
+        }
+    }
+    let count = prepared.len() as f64;
+    let on_shared = |fraction: f64| progress(fraction * count);
+    // Worked out before `args`, which borrow them.
+    let on_single: Vec<_> = (0..prepared.len())
+        .map(|i| move |fraction: f64| progress(i as f64 + fraction))
+        .collect();
+    let args: Vec<EncodeArgs> = prepared
+        .iter()
+        .zip(&on_single)
+        .map(|((item, p), on_single)| EncodeArgs {
+            ffmpeg_path,
+            source_paths: &p.sources,
+            output_path: &p.output_path,
+            tier: item.tier,
+            channel: item.channel,
+            encoder,
+            curve: &p.curve,
+            scratch_dir: &p.scratch_dir,
+            cpu_pool_threads,
+            // Sources are always uniform real footage (gaps are left out,
+            // not filled with black), which the GPU decoder handles.
+            software_input: false,
+            gpu_gate,
+            progress: on_single,
+        })
+        .collect();
+
+    if args.len() > 1 {
+        let started = Instant::now();
+        match ffmpeg::encode_shared(&args, cancel, &on_shared) {
+            Ok(()) => {
+                for (item, p) in &prepared {
+                    let result = Ok(p.output_path.clone());
+                    outcomes.push(finish_item(db, item, p, encoder, caps, started.elapsed(), result));
+                }
+                return outcomes;
+            }
+            // When cancelled, the loop below hands every item back.
+            Err(_) if cancel.load(Ordering::Relaxed) => {}
+            Err(e) => eprintln!(
+                "[timelapse] shared encode failed, encoding separately: trip={} channel={} error={e}",
+                items[0].trip_id,
+                items[0].channel.as_str(),
+            ),
+        }
     }
 
-    // Interior/Rear outcomes: Complete → encode as-is.
-    // CameraDoesNotRecord → skip (single-channel cameras).
-    // PadWithBlack → generate placeholder MP4s for the missing
-    // positions so the concat stream stays the expected duration
-    // and stays in sync with the front/interior channels.
+    for ((item, p), args) in prepared.iter().zip(&args) {
+        let started = Instant::now();
+        let result = if cancel.load(Ordering::Relaxed) {
+            Err(AppError::Internal("cancelled".into()))
+        } else {
+            ffmpeg::encode_trip_channel(args, cancel)
+        };
+        outcomes.push(finish_item(db, item, p, encoder, caps, started.elapsed(), result));
+    }
+    outcomes
+}
+
+/// Everything one encode needs, worked out from the trip.
+struct PreparedItem {
+    sources: Vec<String>,
+    /// In trip time, with gaps where the camera was off. For the player.
+    persist_curve: Vec<crate::timelapse::speed_curve::CurveSegment>,
+    /// In source time, without gaps. For the encoder.
+    curve: Vec<crate::timelapse::speed_curve::CurveSegment>,
+    missing_count: usize,
+    output_path: PathBuf,
+    scratch_dir: PathBuf,
+}
+
+/// Mark an item as running and work out what to encode. Failures are
+/// recorded here. `finish_item` cleans up the scratch folder this makes.
+fn prepare_item(
+    db: &DbHandle,
+    item: &WorkItem,
+    ctx: &TripEncodeContext,
+    output_root: &Path,
+) -> Result<PreparedItem, ProcessOutcome> {
+    if let Err(e) = mark_running(db, item) {
+        eprintln!("[timelapse] mark_running failed: {e}");
+        return Err(ProcessOutcome::Failed);
+    }
+
+    // Resolve which of this channel's siblings exist. Missing positions
+    // are NOT padded with black — the channel is encoded from its real
+    // footage only and its curve omits the gaps; the player holds +
+    // black-overlays across them. Empty `sources` ⇒ camera never records
+    // this channel ⇒ skip the job.
     let resolution = match resolve_channel_sources(
         &ctx.front_sources,
         &ctx.front_durations,
@@ -436,7 +562,7 @@ fn process_item(
                 msg
             );
             let _ = record_failed(db, item, &msg);
-            return ProcessOutcome::Failed;
+            return Err(ProcessOutcome::Failed);
         }
     };
 
@@ -462,123 +588,54 @@ fn process_item(
             msg
         );
         let _ = record_failed(db, item, &msg);
-        return ProcessOutcome::Failed;
+        return Err(ProcessOutcome::Failed);
     }
 
-    let (sources, padded_count) = match resolution {
-        SiblingResolution::Complete(v) => (v, 0usize),
-        SiblingResolution::CameraDoesNotRecord => {
-            sweep_scratch_dir(&scratch_dir);
-            let msg = "no files for this channel (camera may not record it)";
-            eprintln!(
-                "[timelapse] job failed: trip={} tier={} channel={} error={}",
-                item.trip_id,
-                item.tier.as_str(),
-                item.channel.as_str(),
-                msg
-            );
-            let _ = record_failed(db, item, msg);
-            return ProcessOutcome::Failed;
-        }
-        SiblingResolution::PadWithBlack {
-            entries,
-            missing_count,
-            reference_sibling,
-        } => {
-            // Probe one real sibling to match codec/resolution/fps.
-            // Concat demuxer is strict — mismatched params get the
-            // placeholder rejected at encode time.
-            let meta = match crate::metadata::mp4_probe::probe(Path::new(&reference_sibling)) {
-                Ok(m) => m,
-                Err(e) => {
-                    sweep_scratch_dir(&scratch_dir);
-                    let msg = format!(
-                        "failed to probe reference sibling \
-                         {reference_sibling} to size black placeholders: {e}"
-                    );
-                    eprintln!(
-                        "[timelapse] job failed: trip={} tier={} channel={} error={}",
-                        item.trip_id,
-                        item.tier.as_str(),
-                        item.channel.as_str(),
-                        msg
-                    );
-                    let _ = record_failed(db, item, &msg);
-                    return ProcessOutcome::Failed;
-                }
-            };
-            let width = meta.width.max(16);
-            let height = meta.height.max(16);
-            // Simple integer fps. Dashcam footage is almost always
-            // 30/1; NTSC-ish 30000/1001 rounds to 30 which the concat
-            // demuxer accepts via rate-tolerant muxing.
-            let fps = (meta.fps_num / meta.fps_den.max(1)).max(1);
+    if resolution.sources.is_empty() {
+        sweep_scratch_dir(&scratch_dir);
+        let msg = "no files for this channel (camera may not record it)";
+        eprintln!(
+            "[timelapse] job skipped: trip={} tier={} channel={} reason={}",
+            item.trip_id,
+            item.tier.as_str(),
+            item.channel.as_str(),
+            msg
+        );
+        let _ = record_failed(db, item, msg);
+        return Err(ProcessOutcome::Failed);
+    }
+    let ChannelResolution {
+        sources,
+        covered,
+        missing_count,
+    } = resolution;
 
-            // Probe pix_fmt + color tags so the placeholders match
-            // the real files' decoded frame parameters. Without this
-            // match, ffmpeg's auto_scaler trips on a -40 ENOSYS reinit
-            // when the first segment is a placeholder (yuv420p,
-            // untagged) and slot 1 is real Wolf Box footage (yuvj420p,
-            // BT.709 tagged). Falls back to Wolf Box-shaped defaults
-            // if parsing fails.
-            let color_meta =
-                ffmpeg::probe_color_metadata(ffmpeg_path, Path::new(&reference_sibling));
-
-            let mut built: Vec<String> = Vec::with_capacity(entries.len());
-            let mut placeholder_err: Option<AppError> = None;
-            for (i, entry) in entries.into_iter().enumerate() {
-                match entry {
-                    ConcatEntry::Real(s) => built.push(s),
-                    ConcatEntry::MissingPlaceholder { duration_s } => {
-                        let path = scratch_dir.join(format!("ph_{i}.mp4"));
-                        match ffmpeg::generate_black_placeholder(
-                            ffmpeg_path,
-                            &path,
-                            width,
-                            height,
-                            fps,
-                            duration_s,
-                            encoder,
-                            &color_meta,
-                        ) {
-                            Ok(()) => {
-                                built.push(path.to_string_lossy().to_string());
-                            }
-                            Err(e) => {
-                                placeholder_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(e) = placeholder_err {
-                sweep_scratch_dir(&scratch_dir);
-                let msg = format!("black placeholder generation failed: {e}");
-                eprintln!(
-                    "[timelapse] job failed: trip={} tier={} channel={} error={}",
-                    item.trip_id,
-                    item.tier.as_str(),
-                    item.channel.as_str(),
-                    msg
-                );
-                let _ = record_failed(db, item, &msg);
-                return ProcessOutcome::Failed;
-            }
-            (built, missing_count)
-        }
-    };
-
-    // Build the speed curve once. Used by `encode_trip_channel` to
-    // dispatch single-shot vs multi-window, by `compose_filter` for
-    // the single-shot filter, and by `serialize_curve` for the JSON
-    // metadata persisted on the timelapse_jobs row. One source of
-    // truth for the (trip, tier) speed shape.
-    let curve = crate::timelapse::speed_curve::build_curve(
+    // Build the trip-level curve once, then restrict it to the ranges
+    // THIS channel actually has footage for. `persist_curve` is in
+    // concat-time (gappy where the camera was off) and is what the
+    // player reads to hold + black-overlay across gaps. `source_curve`
+    // collapses those gaps to source-time so the encoder's per-window
+    // `-ss` seeks land in the gap-closed real-footage source. For a
+    // full-coverage channel both equal the trip curve, so the output
+    // and metadata are byte-for-byte what the old path produced.
+    let trip_curve = crate::timelapse::speed_curve::build_curve(
         &ctx.windows,
         item.tier,
         ctx.total_duration_s,
     );
+    let restricted = crate::timelapse::speed_curve::restrict_curve_to_coverage(
+        &trip_curve,
+        &covered,
+    );
+    // Guarantee no segment is so short at its rate that the per-window
+    // NVENC encode can't open (coverage-boundary slivers / near-adjacent
+    // events). Applied before deriving both the persisted and source
+    // curves so they stay consistent.
+    let persist_curve = crate::timelapse::speed_curve::sanitize_for_encode(
+        &restricted,
+        crate::timelapse::speed_curve::MIN_WINDOW_OUTPUT_S,
+    );
+    let curve = crate::timelapse::speed_curve::collapse_gaps(&persist_curve);
 
     let output_path = output_root.join(format!(
         "{}_{}_{}.mp4",
@@ -587,30 +644,41 @@ fn process_item(
         item.channel.as_str()
     ));
 
-    let args = EncodeArgs {
-        ffmpeg_path,
-        source_paths: &sources,
-        output_path: &output_path,
-        tier: item.tier,
-        channel: item.channel,
-        encoder,
-        curve: &curve,
-        scratch_dir: &scratch_dir,
-        cpu_pool_threads,
-    };
-    let started = Instant::now();
-    let encode_result = ffmpeg::encode_trip_channel(&args, cancel);
-    let elapsed = started.elapsed();
+    Ok(PreparedItem {
+        sources,
+        persist_curve,
+        curve,
+        missing_count,
+        output_path,
+        scratch_dir,
+    })
+}
+
+/// Clean up after an encode and record how it went.
+fn finish_item(
+    db: &DbHandle,
+    item: &WorkItem,
+    prepared: &PreparedItem,
+    encoder: Encoder,
+    caps: &FfmpegCapabilities,
+    elapsed: Duration,
+    encode_result: Result<PathBuf, AppError>,
+) -> ProcessOutcome {
+    let PreparedItem { persist_curve, curve, missing_count, output_path, scratch_dir, .. } =
+        prepared;
 
     // Sweep the per-job scratch dir: placeholders, multi-window
     // source/window temp files, and any partial debris. Best-effort
     // — leaving a stray file is preferable to failing the worker
     // loop on a permissions hiccup.
-    sweep_scratch_dir(&scratch_dir);
+    sweep_scratch_dir(scratch_dir);
 
     match encode_result {
         Ok(path) => {
-            let curve_json = crate::timelapse::speed_curve::serialize_curve(&curve);
+            // Persist the concat-time (gappy) curve — that's what the
+            // player maps against. The encoder used the gap-collapsed
+            // source-time curve; never persist that one.
+            let curve_json = crate::timelapse::speed_curve::serialize_curve(persist_curve);
             let output_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len() as i64);
             if let Err(e) = record_done(
                 db,
@@ -618,7 +686,10 @@ fn process_item(
                 &path,
                 &caps.version,
                 encoder.as_str(),
-                padded_count as i64,
+                // `padded_count` column now records gapped (missing)
+                // segments — no black is baked, but it stays a useful
+                // "how many gaps does this channel have" diagnostic.
+                *missing_count as i64,
                 &curve_json,
                 output_size_bytes,
             ) {
@@ -631,12 +702,12 @@ fn process_item(
             // in the app log so a slow encode is greppable after the
             // fact without joining tables.
             eprintln!(
-                "[timelapse] job done: trip={} tier={} channel={} elapsed={:.1}s padded={} segments={}",
+                "[timelapse] job done: trip={} tier={} channel={} elapsed={:.1}s gaps={} segments={}",
                 item.trip_id,
                 item.tier.as_str(),
                 item.channel.as_str(),
                 elapsed.as_secs_f64(),
-                padded_count,
+                missing_count,
                 curve.len()
             );
             ProcessOutcome::Done
@@ -654,6 +725,15 @@ fn process_item(
                 item.channel.as_str(),
                 e
             );
+            // Remove any stale output left at the canonical path (e.g. a
+            // prior build's file that this attempt didn't overwrite before
+            // failing). Otherwise `relink_present_outputs` sees the stale
+            // file against this now-failed row and silently resurrects it
+            // as "done" — which served the old broken rear timelapse after
+            // the 16x/60x re-encode failed.
+            if output_path.exists() {
+                let _ = std::fs::remove_file(output_path);
+            }
             let _ = record_failed(db, item, &e.to_string());
             ProcessOutcome::Failed
         }
@@ -662,7 +742,7 @@ fn process_item(
 
 /// Best-effort cleanup of a per-job scratch directory: remove every
 /// file under it, then the directory itself. Used at the end of
-/// `process_item` regardless of encode outcome so temp files from
+/// `finish_item` regardless of encode outcome so temp files from
 /// placeholder generation, multi-window source-prep, or aborted
 /// per-window encodes don't accumulate. Failures are swallowed —
 /// a leftover .tmp file is a smaller problem than a worker loop
@@ -699,6 +779,13 @@ fn record_done(
     speed_curve_json: &str,
     output_size_bytes: Option<i64>,
 ) -> Result<(), AppError> {
+    let archive_root = db.archive_root().to_path_buf();
+    // Store the path archive-relative so it survives drive remounts.
+    // Falls back to the absolute string if the output somehow landed
+    // outside the archive root — better to keep a usable-while-mounted
+    // path than refuse to record the row at all.
+    let stored_path = crate::paths::to_archive_relative(output_path, &archive_root)
+        .unwrap_or_else(|_| output_path.to_string_lossy().to_string());
     let conn = db
         .lock()
         .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
@@ -707,7 +794,7 @@ fn record_done(
         &item.trip_id,
         item.tier.as_str(),
         item.channel.as_str(),
-        &output_path.to_string_lossy(),
+        &stored_path,
         ffmpeg_version,
         encoder_used,
         padded_count,
@@ -764,33 +851,18 @@ fn build_trip_context(
     let front_sources: Vec<String> =
         segments.iter().map(|s| s.master_path.clone()).collect();
     let front_durations: Vec<f64> = segments.iter().map(|s| s.duration_s).collect();
-    let stitched = stitch_trip_gps(&segments);
-
-    // Persist trip-stitched GPS so map + speed graph survive a future
-    // "Delete originals". Idempotent — has_current() skips re-writes
-    // when an existing row is already at/above the current parser
-    // version. Persistence failures don't fail the encode; we just
-    // leave the row stale and pick it up on the next pass.
-    if !segments.is_empty() {
-        if let Ok(conn) = db.lock() {
-            let needs_write = !crate::db::trip_gps::has_current(
-                &conn,
-                trip_id,
-                crate::gps::GPS_PARSER_VERSION,
-            )
-            .unwrap_or(false);
-            if needs_write {
-                if let Err(e) = crate::db::trip_gps::upsert(
-                    &conn,
-                    trip_id,
-                    &stitched,
-                    crate::gps::GPS_PARSER_VERSION,
-                ) {
-                    eprintln!("[timelapse] trip_gps upsert failed for {trip_id}: {e}");
-                }
-            }
+    // Reuse a complete track. A failed read must not replace it or be saved
+    // as a successful empty extraction; GPS failure alone needn't stop encoding.
+    let stitched = match load_or_extract_trip_gps(db, trip_id) {
+        Ok(points) => points,
+        Err(e) => {
+            eprintln!("[timelapse] GPS extraction failed for {trip_id}: {e}");
+            let conn = db
+                .lock()
+                .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+            crate::db::trip_gps::load(&conn, trip_id)?.unwrap_or_default()
         }
-    }
+    };
 
     let windows = events::detect_events(&stitched);
     Ok(TripEncodeContext {
@@ -803,8 +875,10 @@ fn build_trip_context(
 
 /// One segment's worth of info needed to build the concat list and
 /// stitch GPS across the trip.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SegmentInfo {
+    pub(crate) id: String,
+    pub(crate) start_time_ms: i64,
     pub(crate) master_path: String,
     pub(crate) duration_s: f64,
     pub(crate) camera_kind: CameraKind,
@@ -815,7 +889,9 @@ fn camera_kind_from_str(s: &str) -> CameraKind {
         "wolfBox" => CameraKind::WolfBox,
         "thinkware" => CameraKind::Thinkware,
         "miltona" => CameraKind::Miltona,
-        "seventyMai" => CameraKind::SeventyMai,
+        "mai70" | "seventyMai" => CameraKind::Mai70,
+        "viofo" => CameraKind::Viofo,
+        "gm" => CameraKind::Gm,
         _ => CameraKind::Generic,
     }
 }
@@ -829,31 +905,45 @@ fn camera_kind_from_str(s: &str) -> CameraKind {
 /// so each row is rejoined to `db.archive_root()` here.
 /// `from_archive_relative` returns the stored value unchanged when it's
 /// already absolute, so pre-migration rows still resolve correctly.
-pub(crate) fn trip_segment_info(db: &DbHandle, trip_id: &str) -> Result<Vec<SegmentInfo>, AppError> {
-    let archive_root = db.archive_root().to_path_buf();
+pub(crate) fn trip_segment_info(
+    db: &DbHandle,
+    trip_id: &str,
+) -> Result<Vec<SegmentInfo>, AppError> {
     let conn = db
         .lock()
         .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+    trip_segment_info_from_conn(&conn, db.archive_root(), trip_id)
+}
+
+pub(crate) fn trip_segment_info_from_conn(
+    conn: &rusqlite::Connection,
+    archive_root: &std::path::Path,
+    trip_id: &str,
+) -> Result<Vec<SegmentInfo>, AppError> {
     // Tombstones have no scannable file — exclude them so the concat
     // list and GPS stitcher only ever see real originals.
     let mut stmt = conn.prepare(
-        "SELECT master_path, duration_s, camera_kind
+        "SELECT master_path, duration_s, camera_kind, id, start_time_ms
          FROM segments
          WHERE trip_id = ?1 AND is_tombstone = 0
-         ORDER BY start_time_ms ASC",
+         ORDER BY start_time_ms ASC, master_path ASC, id ASC",
     )?;
     let rows = stmt.query_map(params![trip_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, f64>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
         ))
     })?;
     let mut out = Vec::new();
     for r in rows {
-        let (rel_path, duration, kind) = r?;
-        let abs_path = crate::paths::from_archive_relative(&rel_path, &archive_root);
+        let (rel_path, duration, kind, id, start_time_ms) = r?;
+        let abs_path = crate::paths::from_archive_relative(&rel_path, archive_root);
         out.push(SegmentInfo {
+            id,
+            start_time_ms,
             master_path: abs_path.to_string_lossy().into_owned(),
             duration_s: duration,
             camera_kind: camera_kind_from_str(&kind),
@@ -862,26 +952,126 @@ pub(crate) fn trip_segment_info(db: &DbHandle, trip_id: &str) -> Result<Vec<Segm
     Ok(out)
 }
 
+/// Append one segment's GPS points to the stitched track, remapping each
+/// to concat-timeline (`cursor + local offset`).
+///
+/// Points whose local `t_offset_s` runs past the segment's video
+/// duration are dropped. Wolf Box parking-mode clips embed GPS for the
+/// whole parked interval (~90 min) into a ~180s video: the `gpmd` track
+/// carries thousands of samples while the video track stays short. Only
+/// the points within the video duration line up with the frames the
+/// concat actually shows; keeping the rest pushes the segment's offsets
+/// far past `cursor`, so the *next* segment's points appear to jump
+/// backwards in concat time. That non-monotonic timeline is what desyncs
+/// the map marker (which advances smoothly) from the video (parked).
+pub(crate) fn append_segment_points(
+    out: &mut Vec<GpsPoint>,
+    cursor: f64,
+    duration_s: f64,
+    points: Vec<GpsPoint>,
+) {
+    for p in points {
+        if p.t_offset_s > duration_s {
+            continue;
+        }
+        out.push(GpsPoint {
+            t_offset_s: cursor + p.t_offset_s,
+            ..p
+        });
+    }
+}
+
 /// Stitch GPS across all segments of a trip, remapping each point's
 /// `t_offset_s` to concat-timeline (cumulative duration of prior
 /// segments). Segments with no GPS contribute no points but still
-/// advance the time cursor. Failed extractions are treated as empty
-/// — a missing GPS trace shouldn't fail the whole encode.
-pub(crate) fn stitch_trip_gps(segments: &[SegmentInfo]) -> Vec<GpsPoint> {
+/// advance the time cursor. A failed extraction is an error, not a
+/// completed empty track; callers can retain an earlier saved track.
+pub(crate) fn stitch_trip_gps(segments: &[SegmentInfo]) -> Result<Vec<GpsPoint>, AppError> {
     let mut out = Vec::new();
     let mut cursor = 0.0;
-    for seg in segments {
-        let points = gps::extract_for_kind(Path::new(&seg.master_path), seg.camera_kind)
-            .unwrap_or_default();
-        for p in points {
-            out.push(GpsPoint {
-                t_offset_s: cursor + p.t_offset_s,
-                ..p
-            });
-        }
+    let requests: Vec<_> = segments
+        .iter()
+        .map(|seg| gps::GpsRequest {
+            path: seg.master_path.clone(),
+            camera_kind: seg.camera_kind,
+        })
+        .collect();
+    for (seg, points) in segments.iter().zip(gps::extract_clips(&requests)) {
+        append_segment_points(&mut out, cursor, seg.duration_s, points?);
         cursor += seg.duration_s;
     }
-    out
+    Ok(out)
+}
+
+/// Refresh only after every original was read successfully. Keep the saved
+/// track when originals are absent, including trips with tombstone segments.
+/// No database lock is held while reading media.
+pub(crate) fn load_or_extract_trip_gps(
+    db: &DbHandle,
+    trip_id: &str,
+) -> Result<Vec<GpsPoint>, AppError> {
+    load_or_extract_trip_gps_with(db, trip_id, stitch_trip_gps)
+}
+
+fn load_or_extract_trip_gps_with<F>(
+    db: &DbHandle,
+    trip_id: &str,
+    extract: F,
+) -> Result<Vec<GpsPoint>, AppError>
+where
+    F: FnOnce(&[SegmentInfo]) -> Result<Vec<GpsPoint>, AppError>,
+{
+    let (segments, saved, complete) = {
+        let conn = db
+            .lock()
+            .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+        let saved = db::trip_gps::load(&conn, trip_id)?;
+        if db::trip_gps::has_current(&conn, trip_id, gps::GPS_PARSER_VERSION)? {
+            return Ok(saved.unwrap_or_default());
+        }
+        let segments = trip_segment_info_from_conn(&conn, db.archive_root(), trip_id)?;
+        let tombstones: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM segments WHERE trip_id = ?1 AND is_tombstone = 1)",
+            params![trip_id],
+            |r| r.get(0),
+        )?;
+        (segments, saved, !tombstones)
+    };
+    if segments.is_empty()
+        || !complete
+        || segments
+            .iter()
+            .any(|s| !std::path::Path::new(&s.master_path).is_file())
+    {
+        return saved.ok_or_else(|| AppError::Internal("GPS originals are unavailable".into()));
+    }
+    let points = extract(&segments)?;
+    let mut conn = db
+        .lock()
+        .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+    // Also serialize against writers using another connection/process. The
+    // input check and publication must observe one database state.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if trip_segment_info_from_conn(&tx, db.archive_root(), trip_id)? != segments {
+        return Err(AppError::Internal(
+            "Trip changed during GPS extraction; retry required".into(),
+        ));
+    }
+    let tombstones: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM segments WHERE trip_id = ?1 AND is_tombstone = 1)",
+        params![trip_id],
+        |r| r.get(0),
+    )?;
+    if tombstones
+        || segments
+            .iter()
+            .any(|s| !std::path::Path::new(&s.master_path).is_file())
+    {
+        return saved.ok_or_else(|| AppError::Internal("GPS originals became unavailable".into()));
+    }
+    db::trip_gps::upsert(&tx, trip_id, &points, gps::GPS_PARSER_VERSION)?;
+    tx.commit()?;
+    Ok(points)
 }
 
 /// Resolve the sibling channel file for a front-channel path by
@@ -904,100 +1094,111 @@ fn resolve_sibling_path(
     )
 }
 
-/// Outcome of resolving non-Front sibling paths for a trip. The
-/// distinction matters for correctness: a camera that doesn't record
-/// this channel at all (single-channel Miltona, Thinkware-without-rear,
-/// etc.) should skip silently, but a trip with *some* siblings missing
-/// is broken — encoding only the files that exist produces a shorter
-/// concat that falls out of sync with the other channels. That's the
-/// bug the 14-minute rear drift turned out to be.
-/// One entry in the concat list passed to ffmpeg. Either a real
-/// on-disk sibling, or a marker that a black placeholder needs to
-/// be generated of a given duration.
-#[derive(Debug, Clone)]
-pub enum ConcatEntry {
-    Real(String),
-    MissingPlaceholder { duration_s: f64 },
-}
-
-#[derive(Debug)]
-pub enum SiblingResolution {
-    /// Every front segment has a matching sibling on disk.
-    Complete(Vec<String>),
-    /// No siblings exist for this channel (expected for single-channel
-    /// cameras). Caller should skip this (trip, channel) gracefully.
-    CameraDoesNotRecord,
-    /// Some siblings exist and some don't. Caller generates black
-    /// placeholders for the missing positions and proceeds with encode:
-    /// output stays the right duration and in sync with sibling
-    /// channels, but the affected stretches show black.
-    PadWithBlack {
-        entries: Vec<ConcatEntry>,
-        missing_count: usize,
-        /// A real sibling file we can probe (via `mp4_probe`) to get
-        /// codec/resolution/framerate for the placeholders so they
-        /// match the concat demuxer's uniformity requirement.
-        reference_sibling: String,
-    },
+/// Resolution of one channel's sources for a trip: the real sibling
+/// files that exist (gaps omitted, in segment order), the maximal
+/// concat-time ranges they cover, and how many segments were missing.
+///
+/// When a camera is off for part of a trip the missing positions are
+/// NOT padded with black. The channel is encoded from its real footage
+/// only and its persisted curve omits the missing concat-ranges; the
+/// player holds + black-overlays the channel across those gaps at
+/// playback time. No baked black means an alignment/coverage fix never
+/// needs a re-encode — only the curve metadata is regenerated.
+///
+/// `sources` empty means the camera never records this channel
+/// (single-channel Miltona, Thinkware without rear, etc.) — the caller
+/// skips the (trip, channel) job gracefully. A full-coverage channel
+/// (the Front master always is, since `front_sources` *are* the trip's
+/// segments) yields a single `[0, total]` covered range.
+#[derive(Debug, Default)]
+pub struct ChannelResolution {
+    pub sources: Vec<String>,
+    pub covered: Vec<(f64, f64)>,
+    pub missing_count: usize,
 }
 
 /// Resolve sources for one (trip, channel) pair. Walks the trip's
 /// master_paths and probes the requested channel's sibling at each
-/// position, classifying the trip as all-present / all-missing /
-/// partially-missing. The Front channel goes through the same path
-/// as Interior/Rear: when a master happens to be a non-Front file
-/// (e.g. the front camera wasn't recording for the first segment of
-/// a trip), the Front job correctly gets a placeholder for that slot
-/// instead of accidentally concatenating a wrong-channel/wrong-
-/// resolution file into the F output.
+/// position, collecting the real files that exist and the maximal
+/// concat-time ranges they cover (runs of consecutive present
+/// siblings). The concat cursor advances by each segment's duration
+/// whether or not the sibling exists, so covered ranges line up with
+/// the trip's concat timeline.
+/// A present sibling counts as real coverage only if its actual video
+/// duration is at least this fraction of the front segment's duration.
+/// Wolf Box occasionally writes a degenerate stub sibling (e.g. a 0.1s
+/// rear clip alongside a 180s front segment — a truncated/aborted
+/// recording). Crediting that stub the *front's* full span inflates the
+/// channel's coverage far past its real footage, so the source-time
+/// curve overruns the actual (gap-closed) source file and tail windows
+/// seek past EOF — which makes the per-window NVENC encode fail to open
+/// ("hw_frames_ctx must be set" / -22). Treating such a stub as a gap
+/// keeps coverage honest. 0.5 cleanly separates legitimate clock skew
+/// (~0.99) and matching tiny parking clips from a true stub (~0.0006).
+const MIN_COVERAGE_FRACTION: f64 = 0.5;
+
+/// Decide whether a found sibling counts as coverage. `real_dur` is the
+/// sibling's probed video duration, or `None` if it couldn't be probed
+/// (corrupt/unreadable header) — in which case we keep the historical
+/// "exists ⇒ present" behavior rather than second-guessing. A
+/// successfully-probed sibling shorter than `MIN_COVERAGE_FRACTION` of
+/// its front segment is rejected as a degenerate stub.
+fn sibling_counts_as_covered(real_dur: Option<f64>, front_dur: f64) -> bool {
+    match real_dur {
+        Some(d) => d >= front_dur * MIN_COVERAGE_FRACTION,
+        None => true,
+    }
+}
+
+/// Whether the encoder uses this sibling rather than skipping it as a
+/// stub. Opens the file.
+pub(crate) fn is_covering_sibling(sibling: &Path, front_dur: f64) -> bool {
+    let real_dur = crate::metadata::mp4_probe::probe(sibling)
+        .map(|m| m.duration_s)
+        .ok();
+    sibling_counts_as_covered(real_dur, front_dur)
+}
+
 fn resolve_channel_sources(
     front_sources: &[String],
     front_durations: &[f64],
     channel: Channel,
-) -> Result<SiblingResolution, AppError> {
+) -> Result<ChannelResolution, AppError> {
     debug_assert_eq!(front_sources.len(), front_durations.len());
 
-    let mut entries: Vec<ConcatEntry> = Vec::with_capacity(front_sources.len());
-    let mut any_present = false;
-    let mut missing_count: usize = 0;
-    let mut reference: Option<String> = None;
+    let mut res = ChannelResolution::default();
+    let mut cursor = 0.0f64;
+    let mut run_start: Option<f64> = None;
 
-    for (path, duration) in front_sources.iter().zip(front_durations.iter()) {
-        match resolve_sibling_path(path, channel)? {
+    for (path, &duration) in front_sources.iter().zip(front_durations.iter()) {
+        let seg_start = cursor;
+        // A sibling that exists but is a degenerate stub (probed duration
+        // far below the front segment) is treated as missing — see
+        // `MIN_COVERAGE_FRACTION`. Probe failures keep "exists ⇒ present".
+        let present = resolve_sibling_path(path, channel)?
+            .filter(|sibling| is_covering_sibling(sibling, duration));
+        match present {
             Some(sibling) => {
-                let s = sibling.to_string_lossy().to_string();
-                if reference.is_none() {
-                    reference = Some(s.clone());
+                res.sources.push(sibling.to_string_lossy().into_owned());
+                if run_start.is_none() {
+                    run_start = Some(seg_start);
                 }
-                entries.push(ConcatEntry::Real(s));
-                any_present = true;
             }
             None => {
-                entries.push(ConcatEntry::MissingPlaceholder { duration_s: *duration });
-                missing_count += 1;
+                res.missing_count += 1;
+                // A gap closes the current covered run at the end of the
+                // previous present segment (== this segment's start).
+                if let Some(rs) = run_start.take() {
+                    res.covered.push((rs, seg_start));
+                }
             }
         }
+        cursor = seg_start + duration;
     }
-
-    if !any_present {
-        return Ok(SiblingResolution::CameraDoesNotRecord);
+    if let Some(rs) = run_start.take() {
+        res.covered.push((rs, cursor));
     }
-    if missing_count == 0 {
-        let paths = entries
-            .into_iter()
-            .filter_map(|e| match e {
-                ConcatEntry::Real(s) => Some(s),
-                ConcatEntry::MissingPlaceholder { .. } => None,
-            })
-            .collect();
-        return Ok(SiblingResolution::Complete(paths));
-    }
-
-    Ok(SiblingResolution::PadWithBlack {
-        entries,
-        missing_count,
-        reference_sibling: reference.expect("any_present ensured we have one"),
-    })
+    Ok(res)
 }
 
 fn build_work_list(
@@ -1024,9 +1225,26 @@ fn build_work_list(
     };
 
     let mut work = Vec::new();
+    let mut skipped_archive_only = 0u64;
     for trip_id in &trips {
+        // Archive-only trip guard. Trips whose only segments are
+        // tombstones (or whose segment rows were GC'd because the
+        // originals vanished) have no source files to encode from.
+        // Enqueuing them would call `upsert_pending`, which nulls the
+        // existing row's `output_path`; the encode then fails with
+        // "no segments found for trip" and the on-disk timelapse
+        // becomes invisible in the UI even though the file is still
+        // there. Skip entirely so the existing row stays intact.
+        let kinds = source_camera_kinds(db, trip_id)?;
+        if kinds.is_empty() {
+            skipped_archive_only += 1;
+            continue;
+        }
         for tier in tiers {
             for channel in channels {
+                if !kinds.iter().any(|kind| channel.possible_for(*kind)) {
+                    continue;
+                }
                 if should_enqueue(db, trip_id, *tier, *channel, scope)? {
                     // Create or reset the row so progress tracking has
                     // a home for each unit. `upsert_pending` resets
@@ -1051,7 +1269,29 @@ fn build_work_list(
             }
         }
     }
+    if skipped_archive_only > 0 {
+        eprintln!(
+            "[timelapse] build_work_list: skipped {skipped_archive_only} archive-only trip(s) (no source segments — existing outputs left intact)"
+        );
+    }
     Ok(work)
+}
+
+/// The cameras that recorded the trip's remaining originals. Empty without
+/// any. Uses the same filter as `trip_segment_info`, so the guard in
+/// `build_work_list` matches the worker's source resolution.
+fn source_camera_kinds(db: &DbHandle, trip_id: &str) -> Result<Vec<CameraKind>, AppError> {
+    let conn = db
+        .lock()
+        .map_err(|_| AppError::Internal("db mutex poisoned".into()))?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT camera_kind FROM segments WHERE trip_id = ?1 AND is_tombstone = 0",
+    )?;
+    let kinds = stmt
+        .query_map([trip_id], |r| r.get::<_, String>(0))?
+        .map(|kind| Ok(camera_kind_from_str(&kind?)))
+        .collect();
+    kinds
 }
 
 fn should_enqueue(
@@ -1140,6 +1380,7 @@ pub(crate) fn discover_library_root(conn: &Connection) -> Result<DiscoveredRoot,
     Ok(DiscoveredRoot::SegmentParent(parent.to_path_buf()))
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,6 +1391,8 @@ mod tests {
     fn unique_dir(tag: &str) -> std::path::PathBuf {
         // Combining PID with a per-test tag plus a monotonic counter keeps
         // parallel test runs from tripping over each other in %TEMP%.
+        // Don't use camera words ("front", "rear") in a tag: lookups would
+        // then also read other tests' folders (see `camera_folders`).
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1165,6 +1408,61 @@ mod tests {
             params![master_path],
         )
         .unwrap();
+    }
+
+    fn gp(t: f64) -> GpsPoint {
+        GpsPoint {
+            t_offset_s: t,
+            lat: 0.0,
+            lon: 0.0,
+            speed_mps: 0.0,
+            heading_deg: 0.0,
+            altitude_m: 0.0,
+            fix_ok: true,
+        }
+    }
+
+    #[test]
+    fn eight_and_sixteen_x_of_a_channel_share_a_decode_on_the_gpu() {
+        let mut chunk = Vec::new();
+        for tier in [Tier::Tier8x, Tier::Tier16x, Tier::Tier60x] {
+            for channel in [Channel::Front, Channel::Rear] {
+                chunk.push(WorkItem { trip_id: "t".into(), tier, channel });
+            }
+        }
+        let names = |on_gpu| -> Vec<String> {
+            group_shared_decodes(&chunk, on_gpu)
+                .iter()
+                .map(|job| {
+                    let parts: Vec<String> = job
+                        .iter()
+                        .map(|i| format!("{}{}", i.tier.as_str(), i.channel.as_str()))
+                        .collect();
+                    parts.join("+")
+                })
+                .collect()
+        };
+        assert_eq!(names(true), ["8xF+16xF", "8xR+16xR", "60xF", "60xR"]);
+        assert_eq!(names(false).len(), 6);
+    }
+
+    #[test]
+    fn append_segment_points_trims_to_duration_and_offsets() {
+        let mut out = Vec::new();
+        // A parking-mode clip: 180s video, but GPS samples run out to
+        // 5399s (whole parked interval). Only points <= 180 should land.
+        let parking: Vec<GpsPoint> = (0..=5399).map(|s| gp(s as f64)).collect();
+        append_segment_points(&mut out, 0.0, 180.0, parking);
+        assert_eq!(out.len(), 181, "kept points beyond the video duration");
+        assert_eq!(out.first().unwrap().t_offset_s, 0.0);
+        assert_eq!(out.last().unwrap().t_offset_s, 180.0);
+
+        // Next segment starts at cursor=180; its points must not appear
+        // before the trimmed tail of the previous one.
+        append_segment_points(&mut out, 180.0, 60.0, vec![gp(0.0), gp(30.0), gp(60.0)]);
+        let monotonic = out.windows(2).all(|w| w[1].t_offset_s >= w[0].t_offset_s);
+        assert!(monotonic, "stitched concat-timeline went backwards");
+        assert_eq!(out.last().unwrap().t_offset_s, 240.0);
     }
 
     #[test]
@@ -1319,11 +1617,27 @@ mod tests {
     }
 
     #[test]
+    fn sibling_coverage_rejects_degenerate_stub_keeps_skew_and_unprobed() {
+        // The May 18 bug: a 0.1s rear stub against a 180s front segment.
+        assert!(!sibling_counts_as_covered(Some(0.1), 180.0));
+        // Legitimate clock skew (~0.5% short) stays covered.
+        assert!(sibling_counts_as_covered(Some(179.0), 180.0));
+        // Matching tiny parking clips stay covered.
+        assert!(sibling_counts_as_covered(Some(0.3), 0.4));
+        // Right at the half-duration boundary counts as covered.
+        assert!(sibling_counts_as_covered(Some(90.0), 180.0));
+        assert!(!sibling_counts_as_covered(Some(89.0), 180.0));
+        // Unprobeable sibling (corrupt header / empty test file) keeps
+        // the historical "exists ⇒ present" behavior.
+        assert!(sibling_counts_as_covered(None, 180.0));
+    }
+
+    #[test]
     fn resolve_channel_sources_front_complete_when_all_masters_are_front() {
         // The common case: master_paths are all F files; the F job's
         // sibling lookup finds each master as its own F sibling and
         // we get Complete back with the same paths.
-        let dir = unique_dir("front-complete");
+        let dir = unique_dir("masters-all-f");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let front_a = dir.join("2026_04_22_103001_00_F.MP4");
@@ -1336,28 +1650,25 @@ mod tests {
             front_b.to_string_lossy().to_string(),
         ];
         let durations = vec![180.0, 180.0];
-        match resolve_channel_sources(&sources, &durations, Channel::Front).unwrap() {
-            SiblingResolution::Complete(got) => {
-                assert_eq!(got.len(), 2);
-                assert!(got.iter().any(|s| s.ends_with("103001_00_F.MP4")));
-                assert!(got.iter().any(|s| s.ends_with("103300_00_F.MP4")));
-            }
-            other => panic!("expected Complete, got {other:?}"),
-        }
+        let r = resolve_channel_sources(&sources, &durations, Channel::Front).unwrap();
+        assert_eq!(r.sources.len(), 2);
+        assert_eq!(r.missing_count, 0);
+        assert!(r.sources.iter().any(|s| s.ends_with("103001_00_F.MP4")));
+        assert!(r.sources.iter().any(|s| s.ends_with("103300_00_F.MP4")));
+        // Full coverage → a single [0, total] range.
+        assert_eq!(r.covered, vec![(0.0, 360.0)]);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resolve_channel_sources_front_pads_when_a_master_is_not_front() {
+    fn resolve_channel_sources_front_gaps_when_a_master_is_not_front() {
         // The 9:43 AM trip case: the first segment's master is a Rear
-        // file (no F existed at that timestamp). The F job for that
-        // trip must place a black-frame placeholder for that slot,
-        // not concatenate the wrong-channel rear file into the F
-        // output (which it used to do via the Front short-circuit and
-        // which trivially fails with filter-reinit -40 because the F
-        // and R cameras record at different resolutions).
-        let dir = unique_dir("front-pads-when-master-is-r");
+        // file (no F existed at that timestamp). The F job leaves that
+        // slot as a coverage gap (no source) rather than concatenating
+        // the wrong-channel rear file into the F output — the player
+        // black-overlays the gap at playback time.
+        let dir = unique_dir("first-master-is-r");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         // Segment 1: only a Rear file on disk.
@@ -1373,37 +1684,20 @@ mod tests {
             front_b.to_string_lossy().to_string(),
         ];
         let durations = vec![180.0, 180.0];
-        match resolve_channel_sources(&sources, &durations, Channel::Front).unwrap() {
-            SiblingResolution::PadWithBlack {
-                entries,
-                missing_count,
-                reference_sibling,
-            } => {
-                assert_eq!(missing_count, 1);
-                assert_eq!(entries.len(), 2);
-                // Slot 0 has no F on disk → placeholder.
-                match &entries[0] {
-                    ConcatEntry::MissingPlaceholder { duration_s } => {
-                        assert!((duration_s - 180.0).abs() < 1e-9);
-                    }
-                    other => panic!("expected MissingPlaceholder at slot 0, got {other:?}"),
-                }
-                // Slot 1 has a real F file.
-                assert!(matches!(entries[1], ConcatEntry::Real(_)));
-                // Reference for placeholder dimensions/fps comes from
-                // the real F file, so placeholders match the F camera's
-                // resolution rather than the rear camera's.
-                assert!(reference_sibling.ends_with("_F.MP4"));
-            }
-            other => panic!("expected PadWithBlack, got {other:?}"),
-        }
+        // Segment 0 has no F on disk → coverage gap; segment 1 is real.
+        let r = resolve_channel_sources(&sources, &durations, Channel::Front).unwrap();
+        assert_eq!(r.missing_count, 1);
+        assert_eq!(r.sources.len(), 1);
+        assert!(r.sources[0].ends_with("094634_00_F.MP4"));
+        // Only segment 1 (concat [180, 360)) is covered; [0, 180) is the gap.
+        assert_eq!(r.covered, vec![(180.0, 360.0)]);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resolve_channel_sources_requests_padding_for_partial_miss() {
-        let dir = unique_dir("padmiss");
+    fn resolve_channel_sources_gaps_for_partial_miss() {
+        let dir = unique_dir("gapmiss");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let front_a = dir.join("2026_04_22_103001_00_F.MP4");
@@ -1419,34 +1713,19 @@ mod tests {
             front_b.to_string_lossy().to_string(),
         ];
         let durations = vec![180.0, 175.5];
-        match resolve_channel_sources(&sources, &durations, Channel::Interior).unwrap() {
-            SiblingResolution::PadWithBlack {
-                entries,
-                missing_count,
-                reference_sibling,
-            } => {
-                assert_eq!(missing_count, 1);
-                assert_eq!(entries.len(), 2);
-                assert!(reference_sibling.ends_with("_I.MP4"));
-                // Position 0 should be real (interior_a exists).
-                assert!(matches!(entries[0], ConcatEntry::Real(_)));
-                // Position 1 should be a placeholder carrying the
-                // front segment's duration (175.5 from durations[1]).
-                match &entries[1] {
-                    ConcatEntry::MissingPlaceholder { duration_s } => {
-                        assert!((duration_s - 175.5).abs() < 1e-9);
-                    }
-                    other => panic!("expected MissingPlaceholder, got {other:?}"),
-                }
-            }
-            other => panic!("expected PadWithBlack, got {other:?}"),
-        }
+        // Segment 0 (interior present) is covered; segment 1 (interior
+        // missing) is a gap. durations = [180, 175.5].
+        let r = resolve_channel_sources(&sources, &durations, Channel::Interior).unwrap();
+        assert_eq!(r.missing_count, 1);
+        assert_eq!(r.sources.len(), 1);
+        assert!(r.sources[0].ends_with("_I.MP4"));
+        assert_eq!(r.covered, vec![(0.0, 180.0)]);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn resolve_channel_sources_reports_camera_does_not_record_when_all_missing() {
+    fn resolve_channel_sources_empty_when_camera_never_records() {
         let dir = unique_dir("allmiss");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1456,10 +1735,9 @@ mod tests {
 
         let sources = vec![front.to_string_lossy().to_string()];
         let durations = vec![180.0];
-        match resolve_channel_sources(&sources, &durations, Channel::Rear).unwrap() {
-            SiblingResolution::CameraDoesNotRecord => {}
-            other => panic!("expected CameraDoesNotRecord, got {other:?}"),
-        }
+        let r = resolve_channel_sources(&sources, &durations, Channel::Rear).unwrap();
+        assert!(r.sources.is_empty(), "camera never records this channel");
+        assert!(r.covered.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1483,15 +1761,466 @@ mod tests {
             front_b.to_string_lossy().to_string(),
         ];
         let durations = vec![180.0, 180.0];
-        match resolve_channel_sources(&sources, &durations, Channel::Rear).unwrap() {
-            SiblingResolution::Complete(v) => {
-                assert_eq!(v.len(), 2);
-                assert!(v.iter().any(|s| s.ends_with("2026_04_22_103000_00_R.MP4")));
-                assert!(v.iter().any(|s| s.ends_with("2026_04_22_103302_00_R.MP4")));
-            }
-            other => panic!("expected Complete, got {other:?}"),
-        }
+        let r = resolve_channel_sources(&sources, &durations, Channel::Rear).unwrap();
+        assert_eq!(r.sources.len(), 2);
+        assert_eq!(r.missing_count, 0);
+        assert!(r.sources.iter().any(|s| s.ends_with("2026_04_22_103000_00_R.MP4")));
+        assert!(r.sources.iter().any(|s| s.ends_with("2026_04_22_103302_00_R.MP4")));
+        assert_eq!(r.covered, vec![(0.0, 360.0)]);
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn only_cameras_the_trip_can_have_are_enqueued() {
+        let db = crate::db::open_in_memory().unwrap();
+        for (trip, kind) in [("gm", "gm"), ("wolf", "wolfBox")] {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trips (id, start_time_ms, end_time_ms, camera_kind, gps_supported, last_seen_ms)
+                 VALUES (?1, 0, 60000, ?2, 0, 0)",
+                params![trip, kind],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, trip_id, start_time_ms, duration_s, master_path, is_event,
+                                       camera_kind, gps_supported, last_seen_ms)
+                 VALUES (?1, ?1, 0, 60.0, 'x.mp4', 0, ?2, 0, 0)",
+                params![trip, kind],
+            )
+            .unwrap();
+        }
+        for (trip, expected) in [("gm", "F R ML MR"), ("wolf", "F I R")] {
+            let ids = [trip.to_string()];
+            let work =
+                build_work_list(&db, Some(&ids), &[Tier::Tier8x], &Channel::ALL, JobScope::NewOnly)
+                    .unwrap();
+            let codes: Vec<_> = work.iter().map(|w| w.channel.as_str()).collect();
+            assert_eq!(codes.join(" "), expected);
+        }
+    }
+
+    /// Regression for the upsert_pending bug. An archive-only trip
+    /// (only tombstone segments, but a `done` timelapse_jobs row
+    /// pointing at an on-disk MP4) must be skipped entirely by
+    /// `build_work_list` so the existing row's `output_path` isn't
+    /// nulled out. Before the fix, RebuildAll would enqueue the trip,
+    /// call `upsert_pending` (clearing `output_path`), the encode
+    /// would then fail with "no segments found for trip", and the
+    /// perfectly good on-disk timelapse would become invisible.
+    #[test]
+    fn build_work_list_skips_archive_only_trips_under_rebuild_all() {
+        let scan_dir = unique_dir("buildlist-archive-only");
+        let _ = fs::remove_dir_all(&scan_dir);
+        fs::create_dir_all(&scan_dir).unwrap();
+        let db = crate::db::open_in_memory_with_root(&scan_dir).unwrap();
+
+        let trip_id = "archive-only-trip";
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trips (id, start_time_ms, end_time_ms, camera_kind,
+                    gps_supported, last_seen_ms)
+                 VALUES (?1, 1000, 2000, 'wolfBox', 1, 0)",
+                params![trip_id],
+            )
+            .unwrap();
+            // A tombstone segment — present in the table but excluded
+            // from `trip_segment_info` and from the new guard's count.
+            conn.execute(
+                "INSERT INTO segments (id, trip_id, start_time_ms, duration_s,
+                    master_path, is_event, camera_kind, gps_supported, last_seen_ms,
+                    is_tombstone)
+                 VALUES ('seg-tomb', ?1, 1000, 60.0, '', 0, 'wolfbox', 1, 0, 1)",
+                params![trip_id],
+            )
+            .unwrap();
+            // Pre-existing done row — must survive the call untouched.
+            db::timelapse_jobs::upsert_pending(&conn, trip_id, "8x", "F").unwrap();
+            db::timelapse_jobs::mark_done(
+                &conn,
+                trip_id,
+                "8x",
+                "F",
+                "Timelapses/archive-only-trip_8x_F.mp4",
+                "7.0",
+                "hevc_nvenc",
+                0,
+                "[]",
+                Some(42),
+            )
+            .unwrap();
+        }
+
+        let work = build_work_list(
+            &db,
+            None,
+            &[Tier::Tier8x],
+            &[Channel::Front],
+            JobScope::RebuildAll,
+        )
+        .unwrap();
+        assert!(
+            work.is_empty(),
+            "archive-only trip must contribute no work items"
+        );
+
+        // Critical: output_path is still pointing at the on-disk file.
+        let conn = db.lock().unwrap();
+        let row = db::timelapse_jobs::get(&conn, trip_id, "8x", "F")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, db::timelapse_jobs::STATUS_DONE);
+        assert_eq!(
+            row.output_path.as_deref(),
+            Some("Timelapses/archive-only-trip_8x_F.mp4"),
+            "RebuildAll over an archive-only trip must NOT null output_path"
+        );
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&scan_dir);
+    }
+
+    /// Trips with at least one live (non-tombstone) segment must still
+    /// be enqueued normally under RebuildAll — the guard is precise to
+    /// the archive-only case.
+    #[test]
+    fn build_work_list_enqueues_trips_with_live_segments() {
+        let scan_dir = unique_dir("buildlist-live");
+        let _ = fs::remove_dir_all(&scan_dir);
+        fs::create_dir_all(&scan_dir).unwrap();
+        let db = crate::db::open_in_memory_with_root(&scan_dir).unwrap();
+
+        let trip_id = "live-trip";
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trips (id, start_time_ms, end_time_ms, camera_kind,
+                    gps_supported, last_seen_ms)
+                 VALUES (?1, 1000, 2000, 'wolfBox', 1, 0)",
+                params![trip_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, trip_id, start_time_ms, duration_s,
+                    master_path, is_event, camera_kind, gps_supported, last_seen_ms,
+                    is_tombstone)
+                 VALUES ('seg-live', ?1, 1000, 60.0,
+                         'Videos/2026_04_22_103001_00_F.MP4', 0, 'wolfbox', 1, 0, 0)",
+                params![trip_id],
+            )
+            .unwrap();
+        }
+
+        let work = build_work_list(
+            &db,
+            None,
+            &[Tier::Tier8x],
+            &[Channel::Front],
+            JobScope::RebuildAll,
+        )
+        .unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].trip_id, trip_id);
+
+        let _ = fs::remove_dir_all(&scan_dir);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn finishing_a_job_swaps_its_share_for_whole_jobs() {
+        let mut s = ProgressState {
+            done: 1,
+            failed: 0,
+            in_progress: vec![1.8, 0.5],
+            current: None,
+            last_emit: Instant::now(),
+        };
+        s.finish_job(0, &[ProcessOutcome::Done, ProcessOutcome::Failed]);
+        assert_eq!((s.done, s.failed, s.in_progress), (2, 1, vec![0.0, 0.5]));
+    }
+}
+
+#[cfg(test)]
+mod gps_cache_tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, DbHandle) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("front.mp4"), b"fixture").unwrap();
+        let db = crate::db::open_in_memory_with_root(root.path()).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO trips (id, start_time_ms, end_time_ms, camera_kind, gps_supported, last_seen_ms)
+                 VALUES ('trip', 0, 60000, 'wolfBox', 1, 0)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO segments (id, trip_id, start_time_ms, duration_s, master_path, is_event, camera_kind, gps_supported, last_seen_ms)
+                 VALUES ('segment', 'trip', 0, 60, 'front.mp4', 0, 'wolfBox', 1, 0)", [],
+            ).unwrap();
+        }
+        (root, db)
+    }
+
+    fn points() -> Vec<GpsPoint> {
+        vec![GpsPoint {
+            t_offset_s: 2.0,
+            lat: 1.0,
+            lon: 2.0,
+            speed_mps: 3.0,
+            heading_deg: 4.0,
+            altitude_m: 5.0,
+            fix_ok: true,
+        }]
+    }
+
+    fn row(db: &DbHandle) -> Option<(String, i32, i64)> {
+        use rusqlite::OptionalExtension;
+        let conn = db.lock().unwrap();
+        conn.query_row("SELECT points_json, parser_version, created_at_ms FROM trip_gps WHERE trip_id = 'trip'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+    }
+
+    fn save(db: &DbHandle, version: i32) {
+        crate::db::trip_gps::upsert(&db.lock().unwrap(), "trip", &points(), version).unwrap();
+    }
+
+    #[test]
+    fn current_track_skips_original_reads() {
+        let (_root, db) = fixture();
+        save(&db, gps::GPS_PARSER_VERSION);
+        let before = row(&db);
+        let loaded =
+            load_or_extract_trip_gps_with(&db, "trip", |_| panic!("cache hit must not read media"))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn failed_refresh_preserves_good_track_and_retries() {
+        let (_root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        for reason in ["read failed", "cancelled"] {
+            assert!(load_or_extract_trip_gps_with(&db, "trip", |_| {
+                Err(AppError::Internal(reason.into()))
+            }).is_err());
+            assert_eq!(row(&db), before);
+        }
+        load_or_extract_trip_gps_with(&db, "trip", |_| Ok(points())).unwrap();
+        assert_eq!(row(&db).unwrap().1, gps::GPS_PARSER_VERSION);
+    }
+
+    #[test]
+    fn failed_first_read_is_not_persisted_as_empty() {
+        let (_root, db) = fixture();
+        assert!(
+            load_or_extract_trip_gps_with(&db, "trip", |_| Err(AppError::Internal(
+                "read failed".into()
+            )))
+            .is_err()
+        );
+        assert!(row(&db).is_none());
+    }
+
+    #[test]
+    fn successful_empty_read_is_cached() {
+        let (_root, db) = fixture();
+        load_or_extract_trip_gps_with(&db, "trip", |_| Ok(Vec::new())).unwrap();
+        assert_eq!(row(&db).unwrap().0, "[]");
+        load_or_extract_trip_gps_with(&db, "trip", |_| {
+            panic!("completed empty track must be reused")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn missing_originals_preserve_even_an_old_track() {
+        let (root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        std::fs::remove_file(root.path().join("front.mp4")).unwrap();
+        let loaded = load_or_extract_trip_gps_with(&db, "trip", |_| {
+            panic!("missing originals must not rebuild")
+        })
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(row(&db), before);
+        db.lock()
+            .unwrap()
+            .execute("DELETE FROM segments", [])
+            .unwrap();
+        load_or_extract_trip_gps_with(&db, "trip", |_| panic!("archive-only must not rebuild"))
+            .unwrap();
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn partially_deleted_originals_do_not_shorten_saved_track() {
+        let (_root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        db.lock().unwrap().execute(
+            "INSERT INTO segments (id, trip_id, start_time_ms, duration_s, master_path, is_event, camera_kind, gps_supported, last_seen_ms, is_tombstone)
+             VALUES ('deleted', 'trip', 60000, 60, '', 0, 'wolfBox', 1, 0, 1)", [],
+        ).unwrap();
+        load_or_extract_trip_gps_with(&db, "trip", |_| {
+            panic!("partial source must not replace full route")
+        })
+        .unwrap();
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn changed_membership_during_extraction_rejects_stale_write() {
+        let (_root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        let result = load_or_extract_trip_gps_with(&db, "trip", |_| {
+            db.lock()
+                .unwrap()
+                .execute("UPDATE segments SET duration_s = 120", [])
+                .unwrap();
+            Ok(Vec::new())
+        });
+        assert!(result.is_err());
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn disappearing_source_during_extraction_preserves_saved_track() {
+        let (root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        load_or_extract_trip_gps_with(&db, "trip", |_| {
+            std::fs::remove_file(root.path().join("front.mp4")).unwrap();
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn membership_refresh_accepts_a_validated_viofo_boundary_correction() {
+        let (_root, db) = fixture();
+        let timed = |ms: i64, lon, speed_mps, heading_deg| gps::viofo::TimedGpsPoint {
+            utc: chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .naive_utc(),
+            point: GpsPoint {
+                t_offset_s: ms as f64 / 1000.0,
+                lat: 0.0,
+                lon,
+                speed_mps,
+                heading_deg,
+                altitude_m: 0.0,
+                fix_ok: true,
+            },
+        };
+        let mut left = vec![
+            timed(0, 0.0, 11.12, 90.0),
+            timed(1_000, 0.0001, 11.12, 90.0),
+            timed(2_000, 20.0, 0.0, 0.0),
+        ];
+        let mut right = vec![
+            timed(3_000, 0.0003, 11.12, 90.0),
+            timed(4_000, 0.0004, 11.12, 90.0),
+        ];
+        let saved: Vec<_> = left.iter().map(|p| p.point.clone()).collect();
+        crate::db::trip_gps::upsert(&db.lock().unwrap(), "trip", &saved, 0).unwrap();
+        gps::viofo::validate_boundary("left", &mut left, "right", &mut right);
+        assert_eq!(
+            left.len(),
+            2,
+            "neighbor evidence excludes the old terminal point"
+        );
+        let corrected: Vec<_> = left.into_iter().chain(right).map(|p| p.point).collect();
+        let result = load_or_extract_trip_gps_with(&db, "trip", |_| Ok(corrected.clone())).unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::to_value(&corrected).unwrap()
+        );
+        assert_eq!(row(&db).unwrap().1, gps::GPS_PARSER_VERSION);
+        assert!(!row(&db).unwrap().0.contains("20.0"));
+    }
+
+    #[test]
+    fn membership_refresh_accepts_changed_timeline_offsets() {
+        let (_root, db) = fixture();
+        save(&db, 0);
+        let mut corrected = points();
+        corrected[0].t_offset_s += 1.0;
+        load_or_extract_trip_gps_with(&db, "trip", |_| Ok(corrected.clone())).unwrap();
+        assert_eq!(row(&db).unwrap().1, gps::GPS_PARSER_VERSION);
+        assert_eq!(
+            crate::db::trip_gps::load(&db.lock().unwrap(), "trip")
+                .unwrap()
+                .unwrap()[0]
+                .t_offset_s,
+            3.0
+        );
+    }
+
+    #[test]
+    fn changed_segment_identity_during_extraction_rejects_stale_write() {
+        let (_root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        let result = load_or_extract_trip_gps_with(&db, "trip", |_| {
+            db.lock()
+                .unwrap()
+                .execute(
+                    "UPDATE segments SET id = 'replacement', start_time_ms = 1000",
+                    [],
+                )
+                .unwrap();
+            Ok(points())
+        });
+        assert!(result.is_err());
+        assert_eq!(row(&db), before);
+    }
+
+    #[test]
+    fn gps_failure_does_not_stop_video_context_or_mark_backfill_complete() {
+        let (_root, db) = fixture();
+        save(&db, 1);
+        let before = row(&db);
+        let context = build_trip_context(&db, "trip").unwrap();
+        assert_eq!(context.front_sources.len(), 1);
+        assert_eq!(context.total_duration_s, 60.0);
+        assert_eq!(row(&db), before);
+        assert!(!crate::timelapse::cleanup::backfill_one_trip(&db, "trip").unwrap());
+        let after = row(&db).unwrap();
+        let before = before.unwrap();
+        assert_eq!((after.0, after.1), (before.0, before.1));
+    }
+
+    #[test]
+    fn another_connection_changing_inputs_rejects_stale_publication() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("front.mp4"), b"fixture").unwrap();
+        let db = crate::db::open(root.path()).unwrap();
+        db.lock().unwrap().execute_batch(
+            "INSERT INTO trips (id, start_time_ms, end_time_ms, camera_kind, gps_supported, last_seen_ms)
+             VALUES ('trip', 0, 60000, 'wolfBox', 1, 0);
+             INSERT INTO segments (id, trip_id, start_time_ms, duration_s, master_path, is_event, camera_kind, gps_supported, last_seen_ms)
+             VALUES ('segment', 'trip', 0, 60, 'front.mp4', 0, 'wolfBox', 1, 0);"
+        ).unwrap();
+        save(&db, 1);
+        let before = row(&db);
+        let result = load_or_extract_trip_gps_with(&db, "trip", |_| {
+            let external = rusqlite::Connection::open(root.path().join(".tripviewer/tripviewer.db")).unwrap();
+            external.execute("UPDATE segments SET duration_s = 120", []).unwrap();
+            Ok(points())
+        });
+        assert!(result.is_err());
+        assert_eq!(row(&db), before);
+    }
+
 }

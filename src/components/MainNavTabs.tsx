@@ -1,4 +1,5 @@
 import clsx from "clsx";
+import { progressPercent } from "../utils/timelapseRun";
 import { useStore } from "../state/store";
 import { KIND_META, kindCounts } from "../utils/issueKinds";
 import type { MainView } from "../state/store";
@@ -15,7 +16,7 @@ interface TabSpec {
 }
 
 // Main workflow tabs (left cluster). Player is the canvas; Scan,
-// Review, and Timelapse are the analyze → triage → produce phases.
+// Manage, and Timelapse are the analyze → triage → produce phases.
 const MAIN_TABS: TabSpec[] = [
   {
     view: "player",
@@ -28,8 +29,8 @@ const MAIN_TABS: TabSpec[] = [
     accent: { border: "border-sky-500", text: "text-sky-300" },
   },
   {
-    view: "review",
-    label: "Review",
+    view: "manage",
+    label: "Manage",
     accent: { border: "border-emerald-500", text: "text-emerald-300" },
   },
   {
@@ -41,20 +42,24 @@ const MAIN_TABS: TabSpec[] = [
 
 // Utility tabs (right cluster). Configuration / setup screens, not
 // workflow phases — separated by a flex spacer so the tab bar reads
-// "main views on the left, settings on the right." Currently just
-// Places (POI setup for the gps_place scan); future Settings or Help
-// tabs would join here.
+// "main views on the left, settings on the right." Places is POI setup
+// for the gps_place scan.
 const UTILITY_TABS: TabSpec[] = [
   {
     view: "places",
     label: "⚙ Places",
     accent: { border: "border-rose-500", text: "text-rose-300" },
   },
+  {
+    view: "settings",
+    label: "⚙ Settings",
+    accent: { border: "border-amber-500", text: "text-amber-300" },
+  },
 ];
 
 /**
  * Horizontal tab strip rendered at the top of `<main>`. Replaces the
- * sidebar-header Scan/Review/Timelapse button row and the per-view
+ * sidebar-header Scan/Manage/Timelapse button row and the per-view
  * "X Close" buttons. The active tab is the navigation indicator —
  * clicking another tab is the way to leave a view, no Close button
  * needed.
@@ -80,7 +85,7 @@ export function MainNavTabs() {
       return `Scanning… ${scanProgress?.done ?? 0}/${scanProgress?.total ?? "?"}`;
     }
     if (view === "timelapse" && timelapseRunning) {
-      return `Encoding… ${timelapseProgress?.done ?? 0}/${timelapseProgress?.total ?? "?"}`;
+      return `Encoding… ${timelapseProgress?.done ?? 0}/${timelapseProgress?.total ?? "?"} (${progressPercent(timelapseProgress)}%)`;
     }
     return baseLabel;
   }

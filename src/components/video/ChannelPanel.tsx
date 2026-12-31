@@ -1,5 +1,17 @@
-import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  forwardRef,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import clsx from "clsx";
+import { usePausedZoom } from "./usePausedZoom";
+import { useStore } from "../../state/store";
+import { holdFrame } from "../../utils/heldFrame";
+import { releaseVideo, restoreVideo } from "../../utils/videoLifecycle";
 
 // Diagnostic toggles. Both default off so production builds stay silent.
 //
@@ -39,14 +51,23 @@ interface Props {
   label: string;
   src: string;
   isMaster: boolean;
+  positioning?: boolean;
+  /** Cover the whole app window (Linux fullscreen, see useWindowFullscreen). */
+  fillWindow?: boolean;
+  /** Show the picture turned. The size is the panel's, before turning. */
+  turned?: { degrees: -90 | 90; width: number; height: number };
   onClick?: () => void;
   onDoubleClick?: () => void;
 }
 
 export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
-  function ChannelPanel({ label, src, isMaster, onClick, onDoubleClick }, ref) {
+  function ChannelPanel({ label, src, isMaster, positioning = false, fillWindow = false, turned, onClick, onDoubleClick }, ref) {
     const [error, setError] = useState<string | null>(null);
     const [ready, setReady] = useState(false);
+    // True while this channel is in a coverage gap (camera was off for
+    // this stretch in tiered playback). The SyncEngine holds the
+    // `<video>`; we paint black over it. Always false in Original mode.
+    const gapped = useStore((s) => s.gappedChannels[label] ?? false);
     // `showLoading` is `!ready` debounced by LOADING_OVERLAY_DELAY_MS.
     // Fast loads (the common case on Windows/Chromium and on macOS now
     // that the loopback HTTP server feeds AVFoundation moov immediately)
@@ -55,6 +76,13 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
     // without a flash of "Loading…". Genuinely slow loads still show it.
     const [showLoading, setShowLoading] = useState(false);
     const localRef = useRef<HTMLVideoElement | null>(null);
+    // The last picture of the previous clip covers the <video> until the new
+    // one has a picture, which takes up to about a second. Without it every
+    // camera goes black at each clip change.
+    const heldRef = useRef<HTMLCanvasElement | null>(null);
+    const [holding, setHolding] = useState(false);
+    const tripId = useStore((s) => s.loadedTripId);
+    const heldTripRef = useRef(tripId);
 
     // Merge the forwarded ref with our local ref so we can attach debug
     // listeners without disturbing whatever the parent is doing with the ref.
@@ -67,13 +95,71 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
       [ref],
     );
 
-    useEffect(() => {
+    // Free the decoder on unmount (leaving the Player tab, or a channel
+    // disappearing). Deliberately not keyed on `src`: swapping `src` on a
+    // live element already replaces its pipeline without leaking.
+    const srcRef = useRef(src);
+    srcRef.current = src;
+    useLayoutEffect(() => {
+      const video = localRef.current;
+      if (!video) return;
+      restoreVideo(video, srcRef.current);
+      return () => releaseVideo(video);
+    }, []);
+
+    const isPlaying = useStore((s) => s.isPlaying);
+    const canZoom = !isPlaying && ready && !error && !gapped;
+    const zoom = usePausedZoom(localRef, canZoom, src, turned !== undefined);
+
+    // `src` is set here instead of in the JSX, because React would replace it
+    // before the old picture can be copied. Another trip's picture is never
+    // held, so nobody mistakes it for the trip they just picked.
+    useLayoutEffect(() => {
+      const video = localRef.current;
+      const sameTrip = heldTripRef.current === tripId;
+      heldTripRef.current = tripId;
+      if (!video || video.getAttribute("src") === src) return;
+      // If the last clip never got to show its picture, keep the older one.
+      setHolding(
+        sameTrip &&
+          (holding ||
+            (!gapped && !!heldRef.current && holdFrame(video, heldRef.current))),
+      );
+      video.setAttribute("src", src);
       setError(null);
       setReady(false);
+      // Only a new `src` changes what the panel shows.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [src]);
+
+    // Two frames later the new picture has been painted.
+    useEffect(() => {
+      if (!holding) return;
+      if (error) {
+        setHolding(false);
+        return;
+      }
+      if (!ready || positioning) return;
+      let frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => setHolding(false));
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [holding, ready, positioning, error]);
+
+    useEffect(() => {
       if (DEBUG_MEDIA) {
         console.log(`[media/${label}] boundary src=…${src.slice(-50)}`);
       }
     }, [src, label]);
+
+    // Keep only the selected camera audible without changing the app volume
+    // remembered by PipeWire/WirePlumber across streams.
+    useEffect(() => {
+      const video = localRef.current;
+      if (!video) return;
+      video.defaultMuted = !isMaster;
+      video.muted = !isMaster;
+    }, [isMaster, src]);
 
     // The loading overlay covers the <video> until `loadeddata` fires,
     // so the user sees "Loading…" rather than the black <video> element
@@ -99,10 +185,10 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
         setShowLoading(false);
         return;
       }
-      const LOADING_OVERLAY_DELAY_MS = 150;
+      const LOADING_OVERLAY_DELAY_MS = holding ? 2000 : 150;
       const t = window.setTimeout(() => setShowLoading(true), LOADING_OVERLAY_DELAY_MS);
       return () => window.clearTimeout(t);
-    }, [ready]);
+    }, [ready, holding]);
 
     useEffect(() => {
       if (!DEBUG_MEDIA && !DEBUG_MEDIA_VERBOSE) return;
@@ -198,19 +284,53 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
       };
     }, [label]);
 
+    const turnedBox: CSSProperties | undefined = turned && {
+      position: "absolute",
+      left: "50%",
+      top: "50%",
+      maxWidth: "none",
+      width: turned.width,
+      height: turned.height,
+    };
+
     return (
       <div
+        onPointerDownCapture={zoom.onPointerDownCapture}
+        onClickCapture={zoom.onClickCapture}
         onClick={onClick}
         onDoubleClick={onDoubleClick}
         className={clsx(
-          "group relative h-full w-full overflow-hidden rounded-md bg-black",
+          "group h-full w-full overflow-hidden bg-black",
+          fillWindow
+            ? "fixed inset-0 z-[1100]"
+            : "relative rounded-md [&:fullscreen]:rounded-none",
           (onClick || onDoubleClick) && "cursor-pointer",
         )}
       >
         <video
           ref={setRefs}
-          src={src}
-          className="h-full w-full object-contain"
+          onPointerDown={zoom.onPointerDown}
+          onPointerMove={zoom.onPointerMove}
+          onPointerUp={zoom.onPointerUp}
+          onPointerCancel={zoom.onPointerCancel}
+          onLostPointerCapture={zoom.onLostPointerCapture}
+          style={{
+            // Turned first and moved last, so zooming and dragging follow the
+            // screen.
+            transform:
+              [
+                turned && "translate(-50%, -50%)",
+                zoom.view.scale > 1 &&
+                  `translate(${zoom.view.x}px, ${zoom.view.y}px) scale(${zoom.view.scale})`,
+                turned && `rotate(${turned.degrees}deg)`,
+              ]
+                .filter(Boolean)
+                .join(" ") || undefined,
+            ...turnedBox,
+            touchAction: canZoom && zoom.view.scale > 1 ? "none" : "auto",
+            cursor: canZoom && zoom.view.scale > 1 ? "grab" : undefined,
+          }}
+          className={clsx("h-full w-full object-contain", positioning && "invisible")}
           muted={!isMaster}
           preload="auto"
           playsInline
@@ -235,7 +355,73 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
           }}
         />
 
-        <div className="absolute left-2 top-2 flex flex-col items-start gap-1">
+        <canvas
+          ref={heldRef}
+          aria-hidden
+          className={clsx(
+            "pointer-events-none absolute inset-0 h-full w-full bg-black object-contain",
+            !holding && "hidden",
+          )}
+          style={{
+            ...turnedBox,
+            transform: turned && `translate(-50%, -50%) rotate(${turned.degrees}deg)`,
+          }}
+        />
+
+        {canZoom && (
+          <div
+            // Top right: dashcams burn the time and speed in along the bottom.
+            className={clsx(
+              "absolute right-2 top-2 z-20 flex items-center gap-1 rounded bg-black/80 p-1 text-xs text-white transition-opacity group-hover:opacity-100",
+              zoom.view.scale <= 1 && "opacity-0",
+            )}
+            // Don't take keyboard focus, or Space would press the button
+            // again as well as starting playback.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              aria-label={`Zoom out ${label}`}
+              disabled={zoom.view.scale <= 1}
+              className="rounded px-2 py-1 hover:bg-neutral-700 disabled:opacity-40"
+              onClick={() => zoom.changeZoom(1 / 1.5)}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              aria-label={`Reset zoom ${label}`}
+              title="Reset zoom and pan"
+              className="rounded px-2 py-1 hover:bg-neutral-700"
+              onClick={zoom.reset}
+            >
+              {Math.round(zoom.view.scale * 100)}%
+            </button>
+            <button
+              type="button"
+              aria-label={`Zoom in ${label}`}
+              disabled={zoom.view.scale >= 8}
+              className="rounded px-2 py-1 hover:bg-neutral-700 disabled:opacity-40"
+              onClick={() => zoom.changeZoom(1.5)}
+            >
+              +
+            </button>
+          </div>
+        )}
+        {gapped && (
+          <div className="absolute inset-0 flex items-center justify-center bg-black text-xs text-neutral-600">
+            camera off
+          </div>
+        )}
+
+        <div
+          className={clsx(
+            "absolute left-2 top-2 flex-col items-start gap-1 group-[:fullscreen]:hidden",
+            fillWindow ? "hidden" : "flex",
+          )}
+        >
           <div
             className={clsx(
               "rounded px-2 py-1 text-xs font-medium uppercase tracking-wide backdrop-blur",
@@ -252,6 +438,11 @@ export const ChannelPanel = forwardRef<HTMLVideoElement, Props>(
           {onDoubleClick && (
             <div className="rounded bg-black/60 px-2 py-0.5 text-[10px] text-neutral-300 opacity-0 backdrop-blur transition-opacity group-hover:opacity-100">
               Double-click for fullscreen
+            </div>
+          )}
+          {canZoom && (
+            <div className="rounded bg-black/60 px-2 py-0.5 text-[10px] text-neutral-300 opacity-0 backdrop-blur transition-opacity group-hover:opacity-100">
+              {zoom.view.scale > 1 ? "Drag to move" : "Scroll to zoom"}
             </div>
           )}
         </div>

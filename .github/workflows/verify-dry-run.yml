@@ -1,7 +1,8 @@
 name: Verify updater (dry run)
 
-# Exercises scripts/verify-updater.sh end-to-end on every push/PR without cutting a
-# release tag. Catches shell-portability bugs (e.g. the Windows CRLF base64 bug
+# Exercises scripts/verify-updater.sh end-to-end without cutting a release tag.
+# Runs only when the updater scripts, tauri.conf.json or this file change; it
+# never builds the app, so other changes can't affect it. Catches shell-portability bugs (e.g. the Windows CRLF base64 bug
 # from v0.1.18) and tool-install bugs (e.g. apt-install-minisign on ubuntu-22.04)
 # in the cheap feedback loop instead of on an expensive tag push.
 #
@@ -13,9 +14,23 @@ name: Verify updater (dry run)
 on:
   push:
     branches: [main]
+    paths:
+      - 'scripts/verify-updater.sh'
+      - 'scripts/check-signing-key.sh'
+      - 'src-tauri/tauri.conf.json'
+      - '.github/workflows/verify-dry-run.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'scripts/verify-updater.sh'
+      - 'scripts/check-signing-key.sh'
+      - 'src-tauri/tauri.conf.json'
+      - '.github/workflows/verify-dry-run.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   dry-run:
@@ -48,7 +63,8 @@ jobs:
           case "${{ matrix.platform }}" in
             windows-latest)
               curl -fsSL -o "$SANDBOX/ms.zip" https://github.com/jedisct1/minisign/releases/download/0.11/minisign-0.11-win64.zip
-              unzip -q "$SANDBOX/ms.zip" -d "$SANDBOX"
+              # See verify-updater.sh for why this isn't `unzip`.
+              "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$SANDBOX/ms.zip")" -C "$(cygpath -w "$SANDBOX")"
               MS="$SANDBOX/minisign-win64/minisign.exe"
               ;;
             ubuntu-22.04)

@@ -1,24 +1,23 @@
 //! Filename parsing with auto-detection across multiple dashcam formats.
 //!
-//! We try each parser in order (Wolf Box → Thinkware → Miltona → 70mai →
-//! Generic4Channel) and use the first one that recognizes the filename.
-//! This lets the app
+//! We try each parser in order (Wolf Box → Thinkware → Miltona → 70mai → VIOFO → Wolfcam → GM → Generic4Channel)
+//! and use the first one that recognizes the filename. This lets the app
 //! accept footage from any supported dashcam without the user having to
 //! configure anything or rename files.
 
 use crate::error::AppError;
-use crate::model::{LABEL_FRONT, LABEL_INTERIOR, LABEL_REAR};
-use chrono::{NaiveDate, NaiveDateTime};
+use crate::model::{
+    LABEL_FRONT, LABEL_INTERIOR, LABEL_LEFT_MIRROR, LABEL_REAR, LABEL_RIGHT_MIRROR,
+};
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventMode {
     Normal,
     Event,
-    /// Parking-mode recording (motion- or impact-triggered while parked).
-    Parked,
-    /// Time-lapse recording.
-    Lapse,
+    Parking,
+    ParkingEvent,
     Other(u8),
 }
 
@@ -32,7 +31,14 @@ pub enum CameraKind {
     WolfBox,
     Thinkware,
     Miltona,
-    SeventyMai,
+    /// 70mai (4K T800 and likely other models using the same `NO…`/`EV…`
+    /// naming). Serialized as `"mai70"`.
+    #[serde(alias = "seventyMai")]
+    Mai70,
+    /// VIOFO / Novatek files, serialized as `"viofo"`.
+    Viofo,
+    /// GM Surround Vision Recorder, serialized as `"gm"`.
+    Gm,
     Generic,
 }
 
@@ -40,16 +46,19 @@ impl CameraKind {
     /// Does this camera record GPS data we know how to decode? Used to
     /// decide whether to render the map panel or collapse it with a caption.
     ///
-    /// Thinkware is `false` because the only sample we have contains no GPS
-    /// track at all (just a g-sensor/CAN text track). If a Thinkware model
-    /// with GPS shows up, flip this and add a decoder.
+    /// Thinkware is `false` here because only some models record GPS. The
+    /// scanner turns it on for each clip that has it (see `gps/thinkware.rs`).
     pub fn gps_supported(self) -> bool {
         match self {
             CameraKind::WolfBox => true,
             CameraKind::Miltona => true,
-            // 70mai writes a GPSData*.txt log at the SD card root.
-            CameraKind::SeventyMai => true,
             CameraKind::Thinkware => false,
+            // 70mai: GPS decoded from the per-frame telemetry track
+            // (see `gps/mai70.rs`).
+            CameraKind::Mai70 => true,
+            CameraKind::Viofo => true,
+            // No GPS in the files (checked on a 2023 Escalade).
+            CameraKind::Gm => false,
             // Unknown cameras: optimistically try — we'll get empty points
             // if there's nothing to extract and the UI will show "No GPS data"
             // (which correctly reflects our uncertainty).
@@ -80,6 +89,39 @@ trait FilenameParser: Send + Sync {
 /// Try each parser in order. The first one to match wins.
 /// Returns `Err(InvalidFilename)` if no parser matches.
 pub fn parse(filename: &str) -> Result<ParsedName, AppError> {
+    // First, because `…_F_1.MP4` also looks like a generic camera's channel 1.
+    if let Some((original, copy)) = split_copy_number(filename) {
+        if let Ok(mut parsed) = parse_original(&original) {
+            // A different recording from the original, so its own segment.
+            parsed.group_key.push_str(&format!(":copy{copy}"));
+            return Ok(parsed);
+        }
+    }
+    parse_original(filename)
+}
+
+/// Split the number an import adds when a different file already has the name:
+/// `NO…F_1.MP4` → (`NO…F.MP4`, 1). Only goes by the shape, so a generic
+/// camera's `…_1.MP4` splits too; check that the original name parses.
+pub(crate) fn split_copy_number(filename: &str) -> Option<(String, u32)> {
+    let (stem, ext) = filename.rsplit_once('.')?;
+    let (original, number) = stem.rsplit_once('_')?;
+    if number.starts_with('0') || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((format!("{original}.{ext}"), number.parse().ok()?))
+}
+
+/// Which import copy a clip is, or 0 for a clip with its own name.
+pub(crate) fn copy_number(path: &std::path::Path) -> u32 {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(split_copy_number)
+        .filter(|(original, _)| parse_original(original).is_ok())
+        .map_or(0, |(_, copy)| copy)
+}
+
+fn parse_original(filename: &str) -> Result<ParsedName, AppError> {
     for parser in parsers() {
         if let Some(p) = parser.parse(filename) {
             return Ok(p);
@@ -90,14 +132,17 @@ pub fn parse(filename: &str) -> Result<ParsedName, AppError> {
 
 fn parsers() -> Vec<Box<dyn FilenameParser>> {
     // Order matters: put the most specific formats first, most generic last.
-    // Wolf Box, Thinkware, Miltona, and 70mai all have very distinct shapes
-    // so they can't conflict; the generic 4-channel parser runs last so it
-    // only catches leftovers.
+    // Wolf Box, Thinkware, and Miltona all have very distinct shapes so they
+    // can't conflict; the generic 4-channel parser runs last so it only
+    // catches leftovers.
     vec![
         Box::new(WolfBoxParser),
         Box::new(ThinkwareParser),
         Box::new(MiltonaParser),
-        Box::new(SeventyMaiParser),
+        Box::new(Mai70Parser),
+        Box::new(ViofoParser),
+        Box::new(WolfcamParser),
+        Box::new(GmParser),
         Box::new(Generic4ChannelParser),
     ]
 }
@@ -134,8 +179,7 @@ impl FilenameParser for WolfBoxParser {
             (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
 
         let dt_str = format!("{year}_{month}_{day}_{hms}");
-        let start_time =
-            NaiveDateTime::parse_from_str(&dt_str, "%Y_%m_%d_%H%M%S").ok()?;
+        let start_time = NaiveDateTime::parse_from_str(&dt_str, "%Y_%m_%d_%H%M%S").ok()?;
 
         let event_mode = match event_code {
             "00" => EventMode::Normal,
@@ -168,6 +212,11 @@ impl FilenameParser for WolfBoxParser {
 // Example: `REC_2026_03_06_07_25_52_F.MP4`
 //   C = channel letter (F=Front, R=Rear; Thinkware F200 Pro is 2-channel)
 //
+// The U3000 Pro writes the date and time without inner underscores:
+// `XXX_YYYYMMDD_HHMMSS_C.MP4`, e.g. `REC_20261003_102442_F.MP4` (issue #15).
+// It can take a third camera. We haven't seen a name from one, so `I` for
+// interior is a guess, accepted in the compact form only.
+//
 // Known 3-letter prefixes:
 //   REC — continuous driving (cont_rec/ folder)
 //   EVT — g-sensor event (evt_rec/ folder)
@@ -183,12 +232,25 @@ impl FilenameParser for ThinkwareParser {
     fn parse(&self, filename: &str) -> Option<ParsedName> {
         let stem = strip_video_ext(filename)?;
         let parts: Vec<&str> = stem.split('_').collect();
-        if parts.len() != 8 {
+        let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+        // `date` is YYYYMMDD and `time` is HHMMSS for both shapes, so the
+        // group key doesn't depend on which one the camera uses.
+        let (prefix, date, time, chan, compact) = match parts.as_slice() {
+            [prefix, year, month, day, hh, mm, ss, chan] => (
+                *prefix,
+                format!("{year}{month}{day}"),
+                format!("{hh}{mm}{ss}"),
+                *chan,
+                false,
+            ),
+            [prefix, date, time, chan] => {
+                (*prefix, date.to_string(), time.to_string(), *chan, true)
+            }
+            _ => return None,
+        };
+        if !digits(&date, 8) || !digits(&time, 6) {
             return None;
         }
-
-        let (prefix, year, month, day, hh, mm, ss, chan) =
-            (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7]);
 
         // Prefix must be 3 uppercase ASCII letters. This keeps us from
         // eagerly matching unrelated formats that happen to have 8 parts.
@@ -203,17 +265,17 @@ impl FilenameParser for ThinkwareParser {
             _ => EventMode::Normal,
         };
 
-        let dt_str = format!("{year}-{month}-{day}T{hh}:{mm}:{ss}");
         let start_time =
-            NaiveDateTime::parse_from_str(&dt_str, "%Y-%m-%dT%H:%M:%S").ok()?;
+            NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S").ok()?;
 
         let channel_label = match chan {
             "F" => LABEL_FRONT.to_string(),
             "R" => LABEL_REAR.to_string(),
+            "I" if compact => LABEL_INTERIOR.to_string(),
             _ => return None,
         };
 
-        let group_key = format!("tw:{year}{month}{day}_{hh}{mm}{ss}_{prefix}");
+        let group_key = format!("tw:{date}_{time}_{prefix}");
 
         Some(ParsedName {
             start_time,
@@ -288,8 +350,7 @@ impl FilenameParser for MiltonaParser {
             mi,
             se
         );
-        let start_time =
-            NaiveDateTime::parse_from_str(&dt_str, "%Y-%m-%dT%H:%M:%S").ok()?;
+        let start_time = NaiveDateTime::parse_from_str(&dt_str, "%Y-%m-%dT%H:%M:%S").ok()?;
 
         let channel_label = match chan {
             "F" => LABEL_FRONT.to_string(),
@@ -316,94 +377,200 @@ impl FilenameParser for MiltonaParser {
 
 // ── 70mai ───────────────────────────────────────────────────────────────────
 //
-// 70mai A810 front camera plus the optional RC12 rear camera. Format:
-//   `{PP}{YYYYMMDD}-{HHMMSS}-{SSSSSS}{C}.MP4`
-// Example: `NO20260522-125624-000184F.MP4`
-//   PP = 2-letter mode prefix:
-//        NO = Normal (continuous)   EV = Event (g-sensor)
-//        PA = Parking               LA = time-Lapse
-//   SSSSSS = 6-digit monotonic serial (the F/B pair shares it)
-//   C  = channel letter (F = front A810, B = rear RC12)
+// Format: `PPYYYYMMDD-HHMMSS-NNNNNNC.MP4`
+// Example: `NO20261018-221543-000352F.MP4`
+//   PP      = 2-letter recording type. `NO` = normal (seen on a 4K T800).
+//             `EV` = event is assumed from 70mai's convention but not yet
+//             confirmed against a real sample; any other prefix is treated
+//             as Normal, like unknown Thinkware prefixes.
+//   NNNNNN  = 6-digit counter shared by every channel of the same minute
+//   C       = channel letter (F = Front, R or B = Rear, C = Cabin → Interior).
+//             The T800 uses `R` for the rear camera, the A410 uses `B` (back).
 //
-// Files live under per-mode root folders (Normal/, Event/, Parking/,
-// Lapse/), each split into Front/ and Back/ subfolders. The hidden
-// `.s_Front` folders hold low-res proxy clips and are skipped by the
-// scanner like any other dotfile directory.
+// The T800 writes each channel to its own folder (`Front/`, `Rear/`,
+// `Cabin/`), so one segment's files live in different directories. That is
+// fine: the walker recurses and grouping uses only `group_key`, never the
+// directory.
 
-struct SeventyMaiParser;
+struct Mai70Parser;
 
-impl FilenameParser for SeventyMaiParser {
+impl FilenameParser for Mai70Parser {
     fn parse(&self, filename: &str) -> Option<ParsedName> {
         let stem = strip_video_ext(filename)?;
-        // Prefix is the first two characters; the rest is the timestamp.
-        if !stem.is_char_boundary(2) {
+        let (prefix, rest) = stem.split_at_checked(2)?;
+        if !prefix.chars().all(|c| c.is_ascii_uppercase()) {
             return None;
         }
-        let (prefix, rest) = stem.split_at(2);
-        let event_mode = match prefix {
-            "NO" => EventMode::Normal,
-            "EV" => EventMode::Event,
-            "PA" => EventMode::Parked,
-            "LA" => EventMode::Lapse,
-            _ => return None,
-        };
 
-        // rest = `YYYYMMDD-HHMMSS-SSSSSSC`
         let parts: Vec<&str> = rest.split('-').collect();
         if parts.len() != 3 {
             return None;
         }
         let (date, time, tail) = (parts[0], parts[1], parts[2]);
 
-        // Date: 8 digits YYYYMMDD.
+        // Date: 8 digits YYYYMMDD. Time: 6 digits HHMMSS.
         if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        // Time: 6 digits HHMMSS.
         if time.len() != 6 || !time.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        // Tail: one or more serial digits followed by a single channel letter.
-        if tail.len() < 2 {
+        // Tail: digits + one channel letter.
+        if tail.len() < 2 || !tail.is_char_boundary(tail.len() - 1) {
             return None;
         }
         let (serial, chan) = tail.split_at(tail.len() - 1);
-        if serial.is_empty() || !serial.chars().all(|c| c.is_ascii_digit()) {
+        if !serial.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
 
-        // Parse the numeric fields explicitly: chrono's `%Y` is greedy and
-        // won't stop after four digits when format specifiers are adjacent,
-        // so the raw `YYYYMMDD` string can't be handed to `parse_from_str`.
-        let yr: i32 = date[0..4].parse().ok()?;
-        let mo: u32 = date[4..6].parse().ok()?;
-        let da: u32 = date[6..8].parse().ok()?;
-        let hh: u32 = time[0..2].parse().ok()?;
-        let mi: u32 = time[2..4].parse().ok()?;
-        let se: u32 = time[4..6].parse().ok()?;
-        let start_time = NaiveDate::from_ymd_opt(yr, mo, da)?.and_hms_opt(hh, mi, se)?;
+        let start_time =
+            NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S").ok()?;
 
-        // 70mai names its folders "Front"/"Back"; the rear RC12 maps to the
-        // app's canonical LABEL_REAR so it sorts (see `label_rank`) and
-        // renders like any other rear channel.
         let channel_label = match chan {
             "F" => LABEL_FRONT.to_string(),
-            "B" => LABEL_REAR.to_string(),
+            "R" | "B" => LABEL_REAR.to_string(),
+            "C" => LABEL_INTERIOR.to_string(),
             _ => return None,
         };
 
-        // Front and back of one recording share prefix + timestamp + serial
-        // and differ only in the channel letter, so the key omits it.
-        let group_key = format!("7m:{prefix}{date}-{time}-{serial}");
+        let event_mode = match prefix {
+            "EV" => EventMode::Event,
+            _ => EventMode::Normal,
+        };
+
+        // The prefix is part of the key so a normal and an event clip that
+        // happen to reuse the same counter never merge.
+        let group_key = format!("m70:{prefix}{date}_{time}_{serial}");
 
         Some(ParsedName {
             start_time,
             event_mode,
             channel_label,
             group_key,
-            camera_kind: CameraKind::SeventyMai,
+            camera_kind: CameraKind::Mai70,
         })
     }
+}
+
+// ── Wolfcam ─────────────────────────────────────────────────────────────────
+//
+// Format: `YYYYMMDDHHMMSS_NNNNNNC.MP4`
+// Example: `20260830154425_000001F.MP4` (Wolfcam X5, issue #14)
+//   NNNNNN = per-file counter. Each channel of a recording gets its own
+//            number, and not always in the same order, so grouping uses the
+//            timestamp only.
+//   C      = channel letter (F = Front, I = Interior; R = Rear is assumed)
+//
+// Each channel has its own folder (`Novatek/MOVIE/Front/`, `.../Inside/`).
+// Novatek firmware suggests GPS like VIOFO's, but we have no sample to check,
+// so these stay `Generic` rather than claim a decoder.
+
+struct WolfcamParser;
+
+impl FilenameParser for WolfcamParser {
+    fn parse(&self, filename: &str) -> Option<ParsedName> {
+        let (stamp, tail) = strip_video_ext(filename)?.split_once('_')?;
+        if stamp.len() != 14 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (channel_label, serial) = if let Some(n) = tail.strip_suffix('F') {
+            (LABEL_FRONT, n)
+        } else if let Some(n) = tail.strip_suffix('I') {
+            (LABEL_INTERIOR, n)
+        } else {
+            (LABEL_REAR, tail.strip_suffix('R')?)
+        };
+        if serial.is_empty() || !serial.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let start_time = NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M%S").ok()?;
+
+        Some(ParsedName {
+            start_time,
+            event_mode: EventMode::Normal,
+            channel_label: channel_label.to_string(),
+            group_key: format!("wc:{stamp}"),
+            camera_kind: CameraKind::Generic,
+        })
+    }
+}
+
+// ── GM Surround Vision Recorder ─────────────────────────────────────────────
+//
+// Format: `NNNNN_YYYYMMDDTHHMMSS_CC_MMMM_PP.avi`
+// Example: `19068_20261230T102353_FR_NRML_NP.avi` (2023 Escalade, issue #7)
+//   NNNNN = counter shared by the four cameras
+//   CC    = camera (FR = front, RR = rear, ML / MR = left / right mirror)
+//   MMMM  = NRML (normal), SECY (security) or THFT (theft)
+//   PP    = PR if the camera protected the clip from being overwritten, or NP
+//
+// Without a clock, the camera writes 19800000T000000, which is no date.
+//
+// Browsers can't play AVI, so an import makes an MP4 with the same name (see
+// `avi.rs`), and that is what the scanner finds.
+
+struct GmParser;
+
+impl FilenameParser for GmParser {
+    fn parse(&self, filename: &str) -> Option<ParsedName> {
+        let stem = strip_video_ext(filename)?;
+        let parts: Vec<&str> = stem.split('_').collect();
+        let [serial, stamp, camera, mode, tail] = parts.as_slice() else {
+            return None;
+        };
+        let capitals = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase());
+        if serial.is_empty()
+            || !serial.bytes().all(|b| b.is_ascii_digit())
+            || stamp.len() != 15
+            || !capitals(mode)
+            || !capitals(tail)
+        {
+            return None;
+        }
+        let start_time = NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S")
+            .ok()
+            .or_else(|| gm_time_without_clock(serial, stamp))?;
+        let channel_label = match *camera {
+            "FR" => LABEL_FRONT,
+            "RR" => LABEL_REAR,
+            "ML" => LABEL_LEFT_MIRROR,
+            "MR" => LABEL_RIGHT_MIRROR,
+            _ => return None,
+        };
+        Some(ParsedName {
+            start_time,
+            event_mode: match (*mode, *tail) {
+                ("SECY" | "THFT", "PR") => EventMode::ParkingEvent,
+                ("SECY" | "THFT", _) => EventMode::Parking,
+                (_, "PR") => EventMode::Event,
+                _ => EventMode::Normal,
+            },
+            channel_label: channel_label.to_string(),
+            group_key: format!("gm:{serial}_{stamp}_{mode}_{tail}"),
+            camera_kind: CameraKind::Gm,
+        })
+    }
+}
+
+/// Clips recorded without a clock all have the same time, so space them by the
+/// camera's counter. That keeps them apart and in order. Clips are 5 minutes
+/// long at most, and the counter's 5 digits stay within the year.
+fn gm_time_without_clock(serial: &str, stamp: &str) -> Option<NaiveDateTime> {
+    let year = stamp.strip_suffix("0000T000000")?.parse().ok()?;
+    let start = chrono::NaiveDate::from_ymd_opt(year, 1, 1)?.and_hms_opt(0, 0, 0)?;
+    let serial: u32 = serial.parse().ok()?;
+    start.checked_add_signed(chrono::Duration::minutes(5 * i64::from(serial)))
+}
+
+/// An AVI from a camera we know. Other AVIs are left to the user.
+pub(crate) fn parse_avi(filename: &str) -> Option<ParsedName> {
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("avi") {
+        return None;
+    }
+    let parsed = parse(&format!("{stem}.mp4")).ok()?;
+    (parsed.camera_kind == CameraKind::Gm).then_some(parsed)
 }
 
 // ── Generic 4-channel fallback ──────────────────────────────────────────────
@@ -469,9 +636,7 @@ fn find_timestamp(parts: &[&str]) -> Option<(NaiveDateTime, String)> {
     for i in 0..parts.len().saturating_sub(3) {
         let window = &parts[i..i + 4];
         let dt_str = format!("{}_{}_{}_{}", window[0], window[1], window[2], window[3]);
-        if let Ok(dt) =
-            NaiveDateTime::parse_from_str(&dt_str, "%Y_%m_%d_%H%M%S")
-        {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&dt_str, "%Y_%m_%d_%H%M%S") {
             return Some((dt, dt_str));
         }
     }
@@ -489,9 +654,123 @@ fn find_timestamp(parts: &[&str]) -> Option<(NaiveDateTime, String)> {
     None
 }
 
+struct ViofoParser;
+impl FilenameParser for ViofoParser {
+    fn parse(&self, filename: &str) -> Option<ParsedName> {
+        super::viofo::parse(filename)
+    }
+}
+
+/// Folder context is evidence for VIOFO protected clips; filename parsing alone
+/// deliberately stays independent of where the file happens to be opened.
+pub fn parse_path(path: &std::path::Path) -> Result<ParsedName, AppError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let parsed = parse(name)?;
+    Ok(super::viofo::apply_path_context(parsed, path))
+}
+
+#[cfg(test)]
+mod viofo_integration_tests {
+    use super::*;
+
+    #[test]
+    fn viofo_does_not_collide_with_other_parsers() {
+        for (name, kind) in [
+            ("2020_01_01_120000_00_F.MP4", CameraKind::WolfBox),
+            ("REC_2020_01_01_12_00_00_F.MP4", CameraKind::Thinkware),
+            ("FILE200101-120000-000001F.MOV", CameraKind::Miltona),
+            ("NO20200101-120000-000001F.MP4", CameraKind::Mai70),
+            ("sample_2020_01_01_120000_1.MP4", CameraKind::Generic),
+        ] {
+            assert!(
+                super::super::viofo::parse(name).is_none(),
+                "VIOFO must reject {name}"
+            );
+            assert_eq!(parse(name).unwrap().camera_kind, kind);
+        }
+    }
+
+    #[test]
+    fn dispatcher_selects_viofo_and_groups_channels_across_firmware_naming() {
+        for names in [
+            ["2025_0706_201953_F.MP4", "2025_0706_201953_I.MP4"],
+            [
+                "2026_0831_065229_000646F.MP4",
+                "2026_0831_065229_000647I.MP4",
+            ],
+            ["2023_0821_180010_062PF.MP4", "2023_0821_180010_063PI.MP4"],
+        ] {
+            let front = parse(names[0]).unwrap();
+            let interior = parse(names[1]).unwrap();
+            assert_eq!(front.camera_kind, CameraKind::Viofo);
+            assert_eq!(interior.camera_kind, CameraKind::Viofo);
+            assert_eq!(front.group_key, interior.group_key);
+            assert_eq!(front.channel_label, LABEL_FRONT);
+            assert_eq!(interior.channel_label, LABEL_INTERIOR);
+            assert_eq!(
+                serde_json::to_string(&front.camera_kind).unwrap(),
+                "\"viofo\""
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gm_surround_vision_cameras_share_a_recording() {
+        let names = ["FR", "ML", "MR", "RR"].map(|c| format!("19068_20261230T102353_{c}_NRML_NP"));
+        let parsed = names.clone().map(|n| parse(&format!("{n}.mp4")).unwrap());
+        let labels = parsed.clone().map(|p| p.channel_label);
+        assert_eq!(labels, ["Front", "Left mirror", "Right mirror", "Rear"]);
+        for p in &parsed {
+            assert_eq!(p.camera_kind, CameraKind::Gm);
+            assert_eq!(p.group_key, parsed[0].group_key);
+            assert_eq!(p.start_time.to_string(), "2026-12-30 10:23:53");
+        }
+
+        // The AVI itself can't be played, so scans must not list it.
+        let avi = format!("{}.avi", names[0]);
+        assert!(parse(&avi).is_err());
+        assert_eq!(parse_avi(&avi).as_ref(), Some(&parsed[0]));
+        assert!(parse_avi("00015_20250422T123240_FR_NRML_PR.AVI").is_some());
+        assert!(parse_avi("19068_20261230T102353_FR_NRML_NP_1.avi").is_some());
+        assert!(parse_avi("holiday.avi").is_none());
+        assert!(parse_avi("2026_03_15_173951_02_F.avi").is_none());
+        assert!(parse_avi(&format!("{}.mp4", names[0])).is_none());
+
+        for (kind, mode) in [
+            ("NRML_NP", EventMode::Normal),
+            ("NRML_PR", EventMode::Event),
+            ("SECY_NP", EventMode::Parking),
+            ("SECY_PR", EventMode::ParkingEvent),
+            ("THFT_PR", EventMode::ParkingEvent),
+        ] {
+            let clip = parse(&format!("01085_20250603T144213_FR_{kind}.mp4")).unwrap();
+            assert_eq!(clip.event_mode, mode, "{kind}");
+        }
+        assert!(parse("00001_20260101T000000_XX_NRML_NP.mp4").is_err());
+        assert!(parse("00001_20261301T000000_FR_NRML_NP.mp4").is_err());
+    }
+
+    #[test]
+    fn gm_clips_without_a_clock_stay_apart_and_in_order() {
+        let clip = |name: &str| parse_avi(&format!("{name}.avi")).unwrap();
+        let front = clip("02463_19800000T000000_FR_SECY_PR");
+        let mirror = clip("02463_19800000T000000_ML_SECY_PR");
+        assert_eq!(front.group_key, mirror.group_key);
+        assert_eq!(front.start_time, mirror.start_time);
+        assert_eq!(front.start_time.to_string(), "1980-01-09 13:15:00");
+        let next = clip("02464_19800000T000000_FR_SECY_PR");
+        assert_eq!((next.start_time - front.start_time).num_minutes(), 5);
+        let last = clip("99999_19800000T000000_FR_NRML_NP");
+        assert!(last.start_time.to_string().starts_with("1980-"));
+    }
     use chrono::NaiveDate;
 
     // ── Wolf Box ────────────────────────────────────────────────────────────
@@ -596,6 +875,60 @@ mod tests {
     }
 
     #[test]
+    fn parses_thinkware_u3000_compact_names() {
+        let f = parse("REC_20261003_102442_F.MP4").unwrap();
+        let r = parse("REC_20261003_102442_R.MP4").unwrap();
+        assert_eq!(f.camera_kind, CameraKind::Thinkware);
+        assert_eq!(f.channel_label, LABEL_FRONT);
+        assert_eq!(r.channel_label, LABEL_REAR);
+        assert_eq!(f.group_key, r.group_key);
+        assert_eq!(f.start_time.to_string(), "2026-10-03 10:24:42");
+        assert_eq!(
+            parse("EVT_20261003_102442_F.MP4").unwrap().event_mode,
+            EventMode::Event
+        );
+        for bad in [
+            "REC_20261303_102442_F.MP4",
+            "REC_2026103_102442_F.MP4",
+            "rec_20261003_102442_F.MP4",
+            "REC_20261003_102442_X.MP4",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn thinkware_long_names_keep_their_group_key() {
+        let p = parse("REC_2026_03_06_07_25_52_F.MP4").unwrap();
+        assert_eq!(p.group_key, "tw:20260306_072552_REC");
+    }
+
+    // ── Wolfcam ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn parses_wolfcam_and_pairs_by_time_not_counter() {
+        let f = parse("20260830161915_000034F.MP4").unwrap();
+        let i = parse("20260830161915_000033I.MP4").unwrap();
+        assert_eq!(f.channel_label, LABEL_FRONT);
+        assert_eq!(i.channel_label, LABEL_INTERIOR);
+        assert_eq!(f.group_key, i.group_key);
+        assert_eq!(f.start_time.to_string(), "2026-08-30 16:19:15");
+        // Two clips only three seconds apart, as seen on the real card.
+        assert_ne!(
+            parse("20260830154632_000009F.MP4").unwrap().group_key,
+            parse("20260830154635_000011F.MP4").unwrap().group_key
+        );
+        for bad in [
+            "20261330154425_000001F.MP4",
+            "20260830154425_F.MP4",
+            "20260830154425_000001X.MP4",
+            "20260830154425_00é.MP4",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn thinkware_rejects_non_uppercase_prefix() {
         // Guard rail: don't accept random 3-char prefixes that aren't
         // clearly Thinkware-style.
@@ -654,8 +987,10 @@ mod tests {
         // not a realistic concern for this brand. The test documents the
         // decision so it shows up if someone greps for "2100".
         let p = parse("FILE991202-151504-000406F.MOV").unwrap();
-        assert_eq!(p.start_time.date(),
-            NaiveDate::from_ymd_opt(2099, 12, 2).unwrap());
+        assert_eq!(
+            p.start_time.date(),
+            NaiveDate::from_ymd_opt(2099, 12, 2).unwrap()
+        );
     }
 
     #[test]
@@ -678,99 +1013,124 @@ mod tests {
         assert!(ThinkwareParser
             .parse("FILE211202-151504-000406F.MOV")
             .is_none());
-        assert!(MiltonaParser
-            .parse("2026_03_15_173951_02_F.MP4")
-            .is_none());
+        assert!(MiltonaParser.parse("2026_03_15_173951_02_F.MP4").is_none());
         assert!(MiltonaParser
             .parse("REC_2026_03_06_07_25_52_F.MP4")
             .is_none());
+    }
+
+    #[test]
+    fn import_copies_keep_their_camera_but_not_their_group() {
+        for name in [
+            "2026_03_15_173951_02_F",
+            "REC_2020_01_01_12_00_00_F",
+            "FILE200101-120000-000001F",
+            "NO20200101-120000-000001F",
+            "2025_0706_201953_F",
+            "20260830154425_000001F",
+            "2026_03_06_072552_A",
+        ] {
+            let original = parse(&format!("{name}.MP4")).unwrap();
+            let copy = parse(&format!("{name}_1.MP4")).unwrap();
+            assert_eq!(copy.camera_kind, original.camera_kind, "{name}");
+            assert_eq!(copy.channel_label, original.channel_label, "{name}");
+            assert_eq!(copy.start_time, original.start_time, "{name}");
+            assert_ne!(copy.group_key, original.group_key, "{name}");
+            assert_eq!(copy_number(std::path::Path::new(&format!("{name}_12.MP4"))), 12);
+        }
+    }
+
+    #[test]
+    fn a_generic_channel_number_is_not_a_copy_number() {
+        let name = "2026_03_06_072552_1.MP4";
+        assert_eq!(parse(name).unwrap().channel_label, "Channel 1");
+        assert_eq!(copy_number(std::path::Path::new(name)), 0);
     }
 
     // ── 70mai ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn parses_seventymai_normal_front() {
-        let p = parse("NO20260522-125624-000184F.MP4").unwrap();
+    fn parses_70mai_t800_front() {
+        let p = parse("NO20261018-221543-000352F.MP4").unwrap();
         assert_eq!(p.channel_label, LABEL_FRONT);
         assert_eq!(p.event_mode, EventMode::Normal);
-        assert_eq!(p.camera_kind, CameraKind::SeventyMai);
+        assert_eq!(p.camera_kind, CameraKind::Mai70);
         assert_eq!(
             p.start_time,
-            NaiveDate::from_ymd_opt(2026, 5, 22)
+            NaiveDate::from_ymd_opt(2026, 10, 18)
                 .unwrap()
-                .and_hms_opt(12, 56, 24)
+                .and_hms_opt(22, 15, 43)
                 .unwrap()
         );
-        assert!(p.group_key.starts_with("7m:"));
+        assert!(p.group_key.starts_with("m70:"));
     }
 
     #[test]
-    fn parses_seventymai_event_parking_lapse_prefixes() {
-        assert_eq!(
-            parse("EV20260521-142650-000127F.MP4").unwrap().event_mode,
-            EventMode::Event
-        );
-        assert_eq!(
-            parse("PA20260519-143946-000004F.MP4").unwrap().event_mode,
-            EventMode::Parked
-        );
-        assert_eq!(
-            parse("LA20260519-134126-000002F.MP4").unwrap().event_mode,
-            EventMode::Lapse
-        );
+    fn parses_70mai_rear_and_cabin() {
+        let r = parse("NO20261018-221543-000352R.MP4").unwrap();
+        let c = parse("NO20261018-221543-000352C.MP4").unwrap();
+        assert_eq!(r.channel_label, LABEL_REAR);
+        assert_eq!(c.channel_label, LABEL_INTERIOR);
     }
 
     #[test]
-    fn parses_seventymai_back_channel() {
-        let p = parse("NO20260522-125624-000184B.MP4").unwrap();
-        assert_eq!(p.channel_label, LABEL_REAR);
-        assert_eq!(p.camera_kind, CameraKind::SeventyMai);
+    fn mai70_three_channels_share_group_key() {
+        let f = parse("NO20261018-221543-000352F.MP4").unwrap();
+        let r = parse("NO20261018-221543-000352R.MP4").unwrap();
+        let c = parse("NO20261018-221543-000352C.MP4").unwrap();
+        assert_eq!(f.group_key, r.group_key);
+        assert_eq!(r.group_key, c.group_key);
     }
 
     #[test]
-    fn seventymai_pair_shares_group_key() {
-        let f = parse("NO20260522-125624-000184F.MP4").unwrap();
-        let b = parse("NO20260522-125624-000184B.MP4").unwrap();
+    fn parses_70mai_a410_rear_and_pairs_it_with_front() {
+        let f = parse("NO20261224-111040-000012F.MP4").unwrap();
+        let b = parse("NO20261224-111040-000012B.MP4").unwrap();
+        assert_eq!(b.channel_label, LABEL_REAR);
+        assert_eq!(b.camera_kind, CameraKind::Mai70);
         assert_eq!(f.group_key, b.group_key);
     }
 
     #[test]
-    fn seventymai_serial_distinguishes_recordings() {
-        let a = parse("NO20260522-125624-000184F.MP4").unwrap();
-        let b = parse("NO20260522-125624-000185F.MP4").unwrap();
+    fn mai70_next_minute_is_a_different_segment() {
+        let a = parse("NO20261018-221543-000352F.MP4").unwrap();
+        let b = parse("NO20261018-221643-000353F.MP4").unwrap();
         assert_ne!(a.group_key, b.group_key);
     }
 
     #[test]
-    fn seventymai_rejects_malformed() {
-        assert!(parse("XX20260522-125624-000184F.MP4").is_err()); // bad prefix
-        assert!(parse("NO20261322-125624-000184F.MP4").is_err()); // month 13
-        assert!(parse("NO20260522-125624-000184.MP4").is_err()); // no channel letter
-        assert!(parse("NO20260522-000184F.MP4").is_err()); // missing a segment
+    fn mai70_event_prefix_is_event_and_never_merges_with_normal() {
+        let ev = parse("EV20261018-221543-000352F.MP4").unwrap();
+        let no = parse("NO20261018-221543-000352F.MP4").unwrap();
+        assert_eq!(ev.event_mode, EventMode::Event);
+        assert_ne!(ev.group_key, no.group_key);
     }
 
     #[test]
-    fn seventymai_does_not_collide_with_other_parsers() {
-        // 70mai parser must reject the other vendors' shapes…
-        assert!(SeventyMaiParser
-            .parse("2026_03_15_173951_02_F.MP4")
-            .is_none());
-        assert!(SeventyMaiParser
-            .parse("REC_2026_03_06_07_25_52_F.MP4")
-            .is_none());
-        assert!(SeventyMaiParser
-            .parse("FILE211202-151504-000406F.MOV")
-            .is_none());
-        // …and the other parsers must reject the 70mai shape.
-        assert!(WolfBoxParser
-            .parse("NO20260522-125624-000184F.MP4")
-            .is_none());
-        assert!(ThinkwareParser
-            .parse("NO20260522-125624-000184F.MP4")
-            .is_none());
-        assert!(MiltonaParser
-            .parse("NO20260522-125624-000184F.MP4")
-            .is_none());
+    fn mai70_rejects_malformed() {
+        // No channel letter
+        assert!(parse("NO20261018-221543-000352.MP4").is_err());
+        // Unknown channel letter
+        assert!(parse("NO20261018-221543-000352X.MP4").is_err());
+        // Impossible date
+        assert!(parse("NO20261340-221543-000352F.MP4").is_err());
+        // Lowercase prefix
+        assert!(parse("no20261018-221543-000352F.MP4").is_err());
+        // Short date
+        assert!(parse("NO261018-221543-000352F.MP4").is_err());
+        // Multi-byte characters must not panic
+        assert!(parse("é20261018-221543-000352F.MP4").is_err());
+    }
+
+    #[test]
+    fn mai70_does_not_collide_with_other_parsers() {
+        let name = "NO20261018-221543-000352F.MP4";
+        assert!(WolfBoxParser.parse(name).is_none());
+        assert!(ThinkwareParser.parse(name).is_none());
+        assert!(MiltonaParser.parse(name).is_none());
+        assert!(Generic4ChannelParser.parse(name).is_none());
+        assert!(Mai70Parser.parse("FILE211202-151504-000406F.MOV").is_none());
+        assert!(Mai70Parser.parse("2026_03_15_173951_02_F.MP4").is_none());
     }
 
     // ── Generic 4-channel ──────────────────────────────────────────────────
